@@ -39,7 +39,7 @@ filesystem/terminal access and is not bound by this design.
 - **Format:** `rules/exec-allowlist.v1.json` — JSON only, no comments, no
   env interpolation, no generated timestamps. Fields: `schema_version`
   (`1`), `kind` (`alloy-ts.shell.exec-allowlist`), `epoch` (monotonic
-  integer, anti-rollback), `rules` array. Each rule: `id`, `surface`,
+  integer, anti-rollback), `builtins` array, `rules` array. Each rule: `id`, `surface`,
   `name`, and for host executables an absolute `path`. No duplicates by
   `id` or `(surface, name)`.
 - **v1 surfaces:** only `host_executable` is accepted. Rules naming
@@ -48,11 +48,27 @@ filesystem/terminal access and is not bound by this design.
   can edit `package.json` or `node_modules/.bin` under an approved name.
   Reintroducing a surface requires binding the executed bytes (hash) in
   the rule.
-- **Argument/environment policy** must be defined before the first host
-  rule (slice 4): an allowlisted binary with arbitrary arguments can run
-  other programs (e.g. `git` via config/aliases/hooks, `node -e`). Each
-  host rule states permitted argument shape and the exact environment;
-  default is no inherited environment beyond an explicit list.
+- **Permitted** = a named builtin from the pinned shell package (below),
+  or a command matching a rule. Anything else is denied 126 before the
+  classifier. The permitted-builtin list is explicit in the rule set
+  (`builtins` array of names), not delegated to the package's own
+  `is_builtin` — which today also delegates to an external crate
+  (fusevm), so the full set is not enumerable from this repo alone.
+  Builtins that can launch other commands are not builtins for this
+  purpose: `git`/`repo` spawn a process and are treated as host
+  executables requiring a rule; any builtin with an exec escape
+  (`xargs`-like, `find -exec`-like, `awk system()`-like) is either
+  excluded from the list or its spawned command goes through the same
+  allowlist check. Slice-1 list is the non-spawning set only.
+- **Argument/environment policy:** each host rule carries `args` and
+  `env` fields in the v1 format now (no schema bump before first use):
+  `args` is an exact argv template or an enumerated subcommand/flag
+  allowlist — never free-form; `env` is the exact environment map,
+  default empty beyond an explicit list. An allowlisted binary with
+  arbitrary arguments can run other programs (e.g. `git` via
+  config/aliases/hooks, `node -e`), so a host rule without `args`/`env`
+  is invalid. Policy content is decided before the first host rule
+  (slice 4); the fields exist from slice 1.
 - **Canonicalisation:** RFC 8785/JCS-style canonical JSON over the parsed
   document; reject duplicate object keys, floats, nulls, unknown fields.
   UTF-8, no BOM. Hash = lowercase hex SHA-256 of canonical bytes.
@@ -72,7 +88,9 @@ filesystem/terminal access and is not bound by this design.
 
 Reuse approval-signatures v0.3 shape — do not invent a fact format. The
 approval payload binds: `approval_id`, `scopes` (must include
-`shell-rules`), rule-set hash, `epoch`, `iat`, expiry. Gateway checks,
+`shell-rules`), rule-set hash, `epoch`, `shell_package_digest`
+(required — builtins are policy; a swapped package with a valid
+approval must refuse on digest mismatch), `iat`, expiry. Gateway checks,
 at startup and per exec (cache keyed by rule-file hash is allowed;
 expiry and revocation re-checked per exec):
 
@@ -83,8 +101,9 @@ expiry and revocation re-checked per exec):
   Revocation + epoch + per-change approval are primary, expiry is a
   backstop; 24 months only if chosen at issuance);
 - not revoked: the signed revocation registry carries a monotonic
-  sequence number; gateway persists the highest sequence seen and
-  refuses a lower-sequence registry (replay). Missing/unreadable
+  sequence number; gateway persists the highest accepted
+  `(sequence, registry_hash)` and refuses a lower sequence, or an equal
+  sequence with a different hash (replay/swap), exactly as for epochs. Missing/unreadable
   registry = refuse. Present registry with the approval id absent means
   not revoked;
 - anti-rollback: gateway persists highest accepted
@@ -157,8 +176,11 @@ compound commands are ever admitted.
 - **Builtin writes:** builtins confine to cwd root, but the root must
   not contain the gateway, shell package, rule sidecar, trust anchors,
   epoch/revocation state, or audit log — or those paths are
-  write-denied explicitly. On Bray the cwd root `~/Workspaces` contains
-  the shell clone, so this exclusion is load-bearing, not theoretical.
+  write-denied explicitly. The exclusion check runs on the resolved
+  (realpath) target, so symlinks cannot bypass it, and renaming or
+  deleting any parent directory of a protected path is denied. On Bray
+  the cwd root `~/Workspaces` contains the shell clone, so this
+  exclusion is load-bearing, not theoretical.
 - **Legacy env allowlist:** `SHELL_ALLOW_HOST_EXECUTABLES` ignored and
   logged loudly in the transition slice; auto-default disk probing
   deleted. Next slice deletes the env name.
@@ -178,14 +200,24 @@ compound commands are ever admitted.
 - **Fields:** `receipt_version`, `receipt_id`, `phase`
   (`intent`/`outcome`), `ts`, `request_id`, `principal_id`,
   `command_hash` (SHA-256 of canonical argv/cwd tuple; no raw command
-  text), `cwd`, `executor_kind`, `shell_package_digest` (builtins are
-  policy too; the package version/digest is bound here and the approval
-  may bind it), `rule_set_hash`, `rule_set_epoch`,
+  text), `cwd`, `executor_kind`, `shell_package_digest` (required in the approval, §2; recorded here
+  per exec), `rule_set_hash`, `rule_set_epoch`,
   `rule_set_approval_id`, `cwd_root_hash`, `exec_policy_config_hash`,
   `rule_id`/null, `command_approval_id`/null, `decision`
   (`allow`/`deny`), `outcome` (`ran` | `denied_not_permitted` |
   `refused_config` | `refused_executor`), `exit_code`/null,
   `http_status`, `duration_ms`, `prev_receipt_hash`, `receipt_hash`.
+- **Nullability by phase:** intent records have `outcome`,
+  `exit_code`, `duration_ms` null; outcome records fill them. When the
+  rule file itself is malformed, `rule_set_hash`/`rule_set_epoch`/
+  `rule_set_approval_id` are null and the raw file hash is recorded
+  instead. `rule_id`/`command_approval_id` null when not applicable.
+- **Lost outcomes:** if the command ran but the outcome write fails, or
+  the gateway crashes between intent and outcome, the intent is an
+  orphan: `audit verify` reports it as "result unknown", never as
+  success or denial. After any receipt-write failure, further exec
+  stops (503 `audit_unavailable`) until the owner inspects; it does not
+  silently continue unaudited.
 - **Storage:** append-only JSONL under
   `~/.alloy/gateway/audit/exec-receipts.jsonl`. Denials same file/fields
   as runs; the `curl --version` denial must be inspectable.
@@ -223,7 +255,9 @@ fact 503 `approval_expired`; replayed older epoch 503
 `rule_set_stale_epoch`; deleted epoch state refuses; missing revocation
 registry 503 `revocation_unavailable`; replayed older registry refuses;
 compound command denied 126; builtin write into gateway/package path
-denied; intent-write failure (audit path unwritable) refuses to run.
+denied; intent-write failure (audit path unwritable) refuses to run; and a
+positive proof: permitted builtin `pwd` runs, exit 0, intent+outcome
+receipts written — a gateway that denies everything must not pass.
 
 **Slice 2 — Delete legacy allowlist + host executor.** Proof:
 `SHELL_ALLOW_HOST_EXECUTABLES='{"curl":"/usr/bin/curl"}'` still yields
