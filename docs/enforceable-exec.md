@@ -60,8 +60,9 @@ filesystem/terminal access and is not bound by this design.
   (`xargs`-like, `find -exec`-like, `awk system()`-like) is either
   excluded from the list or its spawned command goes through the same
   allowlist check. Slice-1 list is the non-spawning set only, named in the signed rule
-  set: `echo pwd cd ls rm cat grep wc touch mkdir which mv exit true
-  false yes seq dirname basename awk` (subject to the exec-escape
+  set: `echo pwd ls rm cat grep wc touch mkdir mv true false seq
+  dirname basename` (slice 1.5 removed `awk yes cd exit which`: awk's
+  internal I/O, yes unbounded output, cd/exit/which session/host probing) (subject to the exec-escape
   check above; `rm`/`mv`/`touch`/`mkdir` are the writing builtins the
   protected-path proof exercises). Redirection (`>`) is not permitted
   in slice 1: argv form only, no shell syntax.
@@ -263,7 +264,7 @@ epoch/revocation state explicitly bootstrapped. Without this, slice 1
 deploying just disables exec — that may be acceptable, but it is a
 choice, not a surprise.
 
-**Slice 1 — Sandbox-only + empty rule set (`epoch: 0`) + approval
+**Slice 1 — Sandbox-only + empty rule set (`epoch: 1`, minimum valid epoch) + approval
 verification + epoch/revocation state + allowlist-before-classifier +
 canary + intent/outcome receipts.** Approval checking is in this slice,
 not deferred: an unchecked signature is theatre. Proof: gate probe
