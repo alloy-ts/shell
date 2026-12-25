@@ -1,0 +1,1 @@
+{"builtins":["awk","basename","cat","cd","dirname","echo","exit","false","grep","ls","mkdir","mv","pwd","rm","seq","touch","true","wc","which","yes"],"epoch":0,"kind":"alloy-ts.shell.exec-allowlist","rules":[],"schema_version":1}
