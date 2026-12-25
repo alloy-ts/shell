@@ -59,12 +59,19 @@ filesystem/terminal access and is not bound by this design.
   executables requiring a rule; any builtin with an exec escape
   (`xargs`-like, `find -exec`-like, `awk system()`-like) is either
   excluded from the list or its spawned command goes through the same
-  allowlist check. Slice-1 list is the non-spawning set only.
+  allowlist check. Slice-1 list is the non-spawning set only, named in the signed rule
+  set: `echo pwd cd ls rm cat grep wc touch mkdir which mv exit true
+  false yes seq dirname basename awk` (subject to the exec-escape
+  check above; `rm`/`mv`/`touch`/`mkdir` are the writing builtins the
+  protected-path proof exercises). Redirection (`>`) is not permitted
+  in slice 1: argv form only, no shell syntax.
 - **Argument/environment policy:** each host rule carries `args` and
   `env` fields in the v1 format now (no schema bump before first use):
-  `args` is an exact argv template or an enumerated subcommand/flag
-  allowlist — never free-form; `env` is the exact environment map,
-  default empty beyond an explicit list. An allowlisted binary with
+  `args`/`env` schema is defined at slice 4; until then the validator
+  rejects any non-empty `rules` array, so no host rule can sneak in
+  under an undefined schema. When defined, `args` is an exact argv
+  template or enumerated subcommand/flag allowlist — never free-form;
+  `env` is the exact environment map. An allowlisted binary with
   arbitrary arguments can run other programs (e.g. `git` via
   config/aliases/hooks, `node -e`), so a host rule without `args`/`env`
   is invalid. Policy content is decided before the first host rule
@@ -106,10 +113,15 @@ expiry and revocation re-checked per exec):
   sequence with a different hash (replay/swap), exactly as for epochs. Missing/unreadable
   registry = refuse. Present registry with the approval id absent means
   not revoked;
-- anti-rollback: gateway persists highest accepted
-  `(epoch, rule_set_hash)`. Accept `epoch > highest`; accept
-  `epoch == highest` only with identical hash; refuse lower epoch or
-  same-epoch-different-hash with 503 `rule_set_stale_epoch`. A missing
+- package digest matches the approval (below) and anti-rollback:
+  gateway persists highest accepted
+  `(epoch, rule_set_hash, shell_package_digest)`. Accept
+  `epoch > highest`; accept `epoch == highest` only with identical
+  hash **and** digest; refuse lower epoch, same-epoch-different-hash,
+  or same-epoch-different-digest with 503 `rule_set_stale_epoch`.
+  Upgrading the package without changing rules therefore requires an
+  epoch bump and a new approval — an old package with its old,
+  still-valid approval must not replay at the same epoch. A missing
   epoch state file refuses exec unless explicitly bootstrapped by the
   owner (deleting state must not permit replay). Same rule for the
   revocation-sequence state. Under the same user (`yumchen`) these
@@ -118,7 +130,12 @@ expiry and revocation re-checked per exec):
 Failure reasons are an enum, each mapping to exactly one HTTP reason in
 §3: `malformed`, `bad_signature`, `hash_mismatch`, `scope_mismatch`,
 `signer_not_allowed`, `revoked`, `revocation_unavailable`, `expired`,
-`verify_unavailable`.
+`verify_unavailable`, `package_digest_mismatch`.
+`shell_package_digest` is SHA-256 over the exact bytes actually loaded:
+the JS entry the worker imports, the native binary it loads, and any
+runtime dependencies resolved from the package directory, hashed as a
+sorted manifest of (relative path, file SHA-256). Hashing a version
+string or an unloaded artifact does not count.
 
 Gateway never issues approvals; it only verifies them. Approving hash X
 cannot approve hash Y; the requesting agent cannot self-approve.
@@ -127,7 +144,7 @@ cannot approve hash Y; the requesting agent cannot self-approve.
 
 1. Editor changes the rule file in a git branch, bumping `epoch`;
    canonical hash computed deterministically.
-2. Owner approves that exact hash+epoch through verify; signed fact with
+2. Owner approves that exact hash+epoch+package digest through verify; signed fact with
    `approval_id` and validity window.
 3. Deployment bundle (Bray LaunchAgent) copies rule file + sidecar.
    Gateway verifies per §2; approval id carried into receipts.
@@ -152,6 +169,7 @@ compound commands are ever admitted.
 | `revoked` | HTTP 503, reason `approval_revoked` | same |
 | Missing/unreadable/replayed revocation registry | HTTP 503, reason `revocation_unavailable` | same |
 | `verify_unavailable` | HTTP 503, reason `verify_unavailable` | same |
+| Package digest mismatch | HTTP 503, reason `package_digest_mismatch` | same |
 | Lower epoch / same-epoch-different-hash / missing epoch state | HTTP 503, reason `rule_set_stale_epoch` | same |
 | Command not in valid rule set | No child spawned; denial exit 126, before classifier | `denied_not_permitted`, `exit_code:126` |
 | Compound syntax in v1 | No child spawned; denial exit 126 | `denied_not_permitted`, `exit_code:126` |
@@ -208,16 +226,19 @@ compound commands are ever admitted.
   `refused_config` | `refused_executor`), `exit_code`/null,
   `http_status`, `duration_ms`, `prev_receipt_hash`, `receipt_hash`.
 - **Nullability by phase:** intent records have `outcome`,
-  `exit_code`, `duration_ms` null; outcome records fill them. When the
-  rule file itself is malformed, `rule_set_hash`/`rule_set_epoch`/
-  `rule_set_approval_id` are null and the raw file hash is recorded
-  instead. `rule_id`/`command_approval_id` null when not applicable.
+  `exit_code`, `duration_ms`, `http_status` null; outcome records fill
+  them. When the rule file itself is malformed, `rule_set_hash`/
+  `rule_set_epoch`/`rule_set_approval_id` are null and
+  `rule_set_raw_sha256` records the raw file hash (null otherwise).
+  `rule_id`/`command_approval_id` null when not applicable.
 - **Lost outcomes:** if the command ran but the outcome write fails, or
   the gateway crashes between intent and outcome, the intent is an
   orphan: `audit verify` reports it as "result unknown", never as
   success or denial. After any receipt-write failure, further exec
-  stops (503 `audit_unavailable`) until the owner inspects; it does not
-  silently continue unaudited.
+  stops (503 `audit_unavailable`) until the owner inspects; the stop
+  is a persisted flag, so a LaunchAgent restart cannot clear it. At
+  startup the gateway also refuses exec on an orphan intent or a
+  half-written last line, until owner inspection clears the flag.
 - **Storage:** append-only JSONL under
   `~/.alloy/gateway/audit/exec-receipts.jsonl`. Denials same file/fields
   as runs; the `curl --version` denial must be inspectable.
