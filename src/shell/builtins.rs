@@ -3,7 +3,34 @@
 //! echo, pwd, cd, ls, rm, cat, touch, mkdir, which, mv, exit, true, false, yes, seq, dirname, basename.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
+
+/// Hard output/input bound for filesystem builtins, matching the
+/// gateway executor's 1 MiB cap. Reads stream or stop at this bound;
+/// a huge file in the cwd root must not OOM the host process.
+pub const MAX_BUILTIN_BYTES: usize = 1024 * 1024;
+const MAX_SEQ_COUNT: i128 = 100_000;
+
+/// Read at most `cap` bytes; Err(()) if the file is larger than cap.
+fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, String> {
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        if out.len() + n > cap {
+            return Err(format!("file exceeds {} byte limit", cap));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn canonical_root(cwd: &Path) -> PathBuf {
+    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
 
 pub struct BuiltinResult {
     pub exit_code: i32,
@@ -535,6 +562,18 @@ fn builtin_rm(args: &[String], cwd: &Path) -> BuiltinResult {
         }
     }
 
+    // Refuse removing the cwd root itself (`.`, `./`, `sub/..`, or a
+    // symlink resolving to it): one approved command must not delete
+    // the whole workspace root.
+    let root = canonical_root(cwd);
+    if targets.iter().any(|t| t == &root) {
+        return BuiltinResult {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: b"rm: refusing to remove cwd root\n".to_vec(),
+        };
+    }
+
     let mut exit_code = 0;
     let mut stderr = Vec::new();
 
@@ -635,9 +674,11 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
     let mut exit_code = 1; // 1 if no line was selected
 
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        let text = String::from_utf8_lossy(stdin_data);
+        let text = String::from_utf8_lossy(
+            &stdin_data[..stdin_data.len().min(MAX_BUILTIN_BYTES)]);
         for line in text.lines() {
             if check_line(line) {
+                if stdout.len() + line.len() + 1 > MAX_BUILTIN_BYTES { break; }
                 exit_code = 0;
                 stdout.extend_from_slice(line.as_bytes());
                 stdout.push(b'\n');
@@ -655,15 +696,50 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
             Ok(p) => p,
             Err(_) => return path_denied("grep", file),
         };
-        match fs::read_to_string(&path) {
-            Ok(content) => {
-                for line in content.lines() {
-                    if check_line(line) {
-                        exit_code = 0;
-                        if files.len() > 1 {
-                            stdout.extend_from_slice(format!("{}:{}\n", file, line).as_bytes());
-                        } else {
-                            stdout.extend_from_slice(format!("{}\n", line).as_bytes());
+        // Stream line-by-line with a bounded line buffer and bounded
+        // total output; never load the whole file.
+        match fs::File::open(&path) {
+            Ok(f) => {
+                let mut reader = BufReader::new(f);
+                let mut raw: Vec<u8> = Vec::new();
+                loop {
+                    raw.clear();
+                    // take() bounds allocation even for a newline-free
+                    // multi-GB line: at most MAX+1 bytes are ever read.
+                    match reader.by_ref().take((MAX_BUILTIN_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut raw) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if raw.len() > MAX_BUILTIN_BYTES {
+                                exit_code = 2;
+                                stderr.extend_from_slice(format!(
+                                    "grep: {}: line exceeds {} byte limit\n",
+                                    file, MAX_BUILTIN_BYTES).as_bytes());
+                                break;
+                            }
+                            let line = String::from_utf8_lossy(&raw);
+                            let line = line.trim_end_matches(['\n', '\r']);
+                            if check_line(line) {
+                                exit_code = 0;
+                                let out = if files.len() > 1 {
+                                    format!("{}:{}\n", file, line)
+                                } else {
+                                    format!("{}\n", line)
+                                };
+                                if stdout.len() + out.len() > MAX_BUILTIN_BYTES {
+                                    exit_code = 2;
+                                    stderr.extend_from_slice(format!(
+                                        "grep: output exceeds {} byte limit\n",
+                                        MAX_BUILTIN_BYTES).as_bytes());
+                                    break;
+                                }
+                                stdout.extend_from_slice(out.as_bytes());
+                            }
+                        }
+                        Err(e) => {
+                            stderr.extend_from_slice(
+                                format!("grep: {}: {}\n", file, e).as_bytes());
+                            break;
                         }
                     }
                 }
@@ -687,28 +763,36 @@ fn builtin_cat(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult 
     let mut exit_code = 0;
 
     if args.is_empty() || (args.len() == 1 && args[0] == "-") {
+        if stdin_data.len() > MAX_BUILTIN_BYTES {
+            return BuiltinResult { exit_code: 1, stdout,
+                stderr: format!("cat: input exceeds {} byte limit\n",
+                    MAX_BUILTIN_BYTES).into_bytes() };
+        }
         stdout.extend_from_slice(stdin_data);
-        return BuiltinResult {
-            exit_code: 0,
-            stdout,
-            stderr,
-        };
+        return BuiltinResult { exit_code: 0, stdout, stderr };
     }
 
     for arg in args {
         if arg == "-" {
-            stdout.extend_from_slice(stdin_data);
+            if stdout.len() + stdin_data.len() > MAX_BUILTIN_BYTES {
+                exit_code = 1;
+                stderr.extend_from_slice(format!(
+                    "cat: input exceeds {} byte limit\n",
+                    MAX_BUILTIN_BYTES).as_bytes());
+            } else {
+                stdout.extend_from_slice(stdin_data);
+            }
         } else {
             let path = match confined_path(cwd, arg) {
                 Ok(p) => p,
                 Err(_) => return path_denied("cat", arg),
             };
-            match fs::read(&path) {
+            match read_capped(&path, MAX_BUILTIN_BYTES - stdout.len()) {
                 Ok(bytes) => stdout.extend_from_slice(&bytes),
                 Err(e) => {
                     exit_code = 1;
-                    stderr
-                        .extend_from_slice(format!("cat: {}: {}\n", path.display(), e).as_bytes());
+                    stderr.extend_from_slice(
+                        format!("cat: {}: {}\n", path.display(), e).as_bytes());
                 }
             }
         }
@@ -748,12 +832,25 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
         count_bytes = true;
     }
 
+    // Streaming stats: chunked, constant memory regardless of file size.
+    fn stats_reader<R: Read>(mut r: R) -> std::io::Result<(usize, usize, usize)> {
+        let (mut lines, mut words, mut bytes) = (0usize, 0usize, 0usize);
+        let mut in_word = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 { break; }
+            bytes += n;
+            for &b in &buf[..n] {
+                if b == b'\n' { lines += 1; }
+                if b.is_ascii_whitespace() { in_word = false; }
+                else if !in_word { in_word = true; words += 1; }
+            }
+        }
+        Ok((lines, words, bytes))
+    }
     let compute_stats = |data: &[u8]| -> (usize, usize, usize) {
-        let lines = data.iter().filter(|&&b| b == b'\n').count();
-        let text = String::from_utf8_lossy(data);
-        let words = text.split_whitespace().count();
-        let bytes = data.len();
-        (lines, words, bytes)
+        stats_reader(data).unwrap_or((0, 0, 0))
     };
 
     let format_counts = |lines: usize, words: usize, bytes: usize, label: &str| -> String {
@@ -798,9 +895,8 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
                 Ok(p) => p,
                 Err(_) => return path_denied("wc", file),
             };
-            match fs::read(&path) {
-                Ok(data) => {
-                    let (l, w, b) = compute_stats(&data);
+            match fs::File::open(&path).and_then(stats_reader) {
+                Ok((l, w, b)) => {
                     stdout.extend_from_slice(format!("{}\n", format_counts(l, w, b, file)).as_bytes());
                 }
                 Err(e) => {
@@ -936,11 +1032,19 @@ fn builtin_mv(args: &[String], cwd: &Path) -> BuiltinResult {
         };
     }
 
+    let root = canonical_root(cwd);
     for src in sources {
         let src_path = match confined_path(cwd, src) {
             Ok(p) => p,
             Err(_) => return path_denied("mv", src),
         };
+        if src_path == root {
+            return BuiltinResult {
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: b"mv: refusing to move cwd root\n".to_vec(),
+            };
+        }
         let target_path = if dest.is_dir() {
             dest.join(src_path.file_name().unwrap_or_default())
         } else {
@@ -1010,19 +1114,31 @@ fn builtin_seq(args: &[String]) -> BuiltinResult {
         ),
     };
 
+    if step == 0 {
+        return BuiltinResult { exit_code: 1, stdout: Vec::new(),
+            stderr: b"seq: step must not be zero\n".to_vec() };
+    }
+    // Precompute count in i128 so huge ranges refuse before allocating.
+    let count: i128 = if step > 0 && end >= start {
+        (end as i128 - start as i128) / step as i128 + 1
+    } else if step < 0 && end <= start {
+        (start as i128 - end as i128) / (-(step as i128)) + 1
+    } else { 0 };
+    if count > MAX_SEQ_COUNT {
+        return BuiltinResult { exit_code: 1, stdout: Vec::new(),
+            stderr: format!("seq: range exceeds {} values\n",
+                MAX_SEQ_COUNT).into_bytes() };
+    }
     let mut stdout = Vec::new();
-    if step > 0 {
-        let mut curr = start;
-        while curr <= end {
-            stdout.extend_from_slice(format!("{}\n", curr).as_bytes());
-            curr += step;
+    let mut curr = start;
+    for _ in 0..count {
+        stdout.extend_from_slice(format!("{}\n", curr).as_bytes());
+        if stdout.len() > MAX_BUILTIN_BYTES {
+            return BuiltinResult { exit_code: 1, stdout: Vec::new(),
+                stderr: format!("seq: output exceeds {} byte limit\n",
+                    MAX_BUILTIN_BYTES).into_bytes() };
         }
-    } else if step < 0 {
-        let mut curr = start;
-        while curr >= end {
-            stdout.extend_from_slice(format!("{}\n", curr).as_bytes());
-            curr += step;
-        }
+        match curr.checked_add(step) { Some(n) => curr = n, None => break }
     }
 
     BuiltinResult {
@@ -1137,4 +1253,48 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
     }
+    #[test]
+    fn rm_and_mv_refuse_cwd_root() {
+        let root = temp_root("root-guard");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("keep.txt"), "x").unwrap();
+        for target in [".", "./", "sub/.."] {
+            let r = builtin_rm(
+                &["-rf".to_string(), target.to_string()], &root);
+            assert_eq!(r.exit_code, 1, "rm {target}");
+            assert!(root.join("keep.txt").exists());
+        }
+        let r = builtin_mv(
+            &[".".to_string(), "sub".to_string()], &root);
+        assert_eq!(r.exit_code, 1);
+        assert!(root.join("keep.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cat_grep_seq_are_bounded() {
+        let root = temp_root("bounds");
+        // Sparse 4 MiB file: cat refuses bounded, grep streams, wc counts.
+        let f = fs::File::create(root.join("big.bin")).unwrap();
+        f.set_len(4 * 1024 * 1024).unwrap();
+        drop(f);
+        let r = builtin_cat(&["big.bin".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.len() <= MAX_BUILTIN_BYTES);
+        let r = builtin_wc(&["-c".to_string(), "big.bin".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 0);
+        assert!(String::from_utf8_lossy(&r.stdout).contains("4194304"));
+        fs::write(root.join("lines.txt"), "needle\nother\n").unwrap();
+        let r = builtin_grep(
+            &["needle".to_string(), "lines.txt".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "needle\n");
+        let r = builtin_seq(&["1".to_string(), "100000000".to_string()]);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.is_empty());
+        let r = builtin_seq(&["1".to_string(), "0".to_string(), "5".to_string()]);
+        assert_eq!(r.exit_code, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
 }
