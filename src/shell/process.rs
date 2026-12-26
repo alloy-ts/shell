@@ -62,18 +62,32 @@ pub struct CommandResult {
     pub failure: Option<ProcessFailure>,
 }
 
-/// Terminate the whole child process group, not just the direct child, so a
-/// shell wrapper like `/bin/sh -c "sleep 1000"` cannot leave orphan workers.
-fn kill_child_tree(child: &mut std::process::Child) {
+/// Terminate the whole child process group by pgid, not just the direct
+/// child, so a shell wrapper like `/bin/sh -c "sleep 1000"` cannot leave
+/// orphan workers. Works even after `Child` has been moved into a waiter
+/// thread (used by the bounded `wait()` path).
+fn kill_child_group(pgid: u32) {
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn killpg(pgid: i32, sig: i32) -> i32;
         }
         unsafe {
-            killpg(child.id() as i32, 9);
+            killpg(pgid as i32, 9);
         }
     }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pgid.to_string(), "/T", "/F"])
+            .status();
+    }
+}
+
+/// Terminate the whole child process group, not just the direct child, so a
+/// shell wrapper like `/bin/sh -c "sleep 1000"` cannot leave orphan workers.
+fn kill_child_tree(child: &mut std::process::Child) {
+    kill_child_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -225,9 +239,31 @@ pub fn run_command(options: CommandOptions) -> std::result::Result<CommandResult
         }
     };
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed to wait for {}: {}", options.program, e))?;
+    // Both pipes reached EOF, but the child itself may still be alive (e.g.
+    // it closed stdio and went to sleep). Bound wait() under the same
+    // deadline too, and kill the whole process group on expiry.
+    let pgid = child.id();
+    let (wait_tx, wait_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        let _ = wait_tx.send(status);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let status = match wait_rx.recv_timeout(remaining) {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            kill_child_group(pgid);
+            return Err(format!("failed to wait for {}: {}", options.program, e));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            kill_child_group(pgid);
+            return Err(format!("wait timed out after {timeout_ms} ms"));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            kill_child_group(pgid);
+            return Err(format!("wait for {} disconnected", options.program));
+        }
+    };
 
     let code = status.code();
     if status.success() {
@@ -308,6 +344,32 @@ mod tests {
             .map(|s| s.success())
             .unwrap_or(false);
         assert!(!alive, "orphan process {pid} survived timeout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_wait_is_bounded_after_stdio_eof() {
+        let dir = std::env::temp_dir().join(format!("shell-wait-{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        // Close stdout/stderr before waiting on the sleeping grandchild so
+        // both drain_stream readers see EOF and wait() is the only blocker.
+        let script = format!(
+            "sleep 5 & echo $! > {}; exec >/dev/null 2>&1; wait",
+            pid_file.display()
+        );
+        let res = run_command(opts(Some(vec!["-c".into(), script]), Some(100.0)));
+        assert!(res.unwrap_err().contains("timed out"));
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "orphan process {pid} survived bounded wait");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
