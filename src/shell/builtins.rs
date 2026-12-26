@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_BUILTIN_BYTES: usize = 1024 * 1024;
 const MAX_SEQ_COUNT: i128 = 100_000;
 
-/// Read at most `cap` bytes; Err(()) if the file is larger than cap.
-fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, String> {
+/// Read at most `cap` bytes; Err(String) if the file is larger than cap.
+pub fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, String> {
     let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
