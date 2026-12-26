@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// Environment variables forwarded to a spawned host process. The worker
+/// already minimizes its env, but the native runner may be called with an
+/// inherited gateway environment (which holds GATEWAY_TOKEN / APPROVER_TOKEN),
+/// so child processes never receive secrets implicitly.
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "TZ", "LANG", "LC_ALL", "TMPDIR", "TERM", "USER", "LOGNAME",
+];
+
 #[derive(Clone, Debug)]
 pub struct EnvEntry {
     pub name: String,
@@ -116,9 +124,20 @@ pub fn run_command(options: CommandOptions) -> std::result::Result<CommandResult
     if let Some(cwd) = &options.cwd {
         cmd.current_dir(cwd);
     }
-    if let Some(env) = &options.env {
-        for entry in env {
-            cmd.env(&entry.name, &entry.value);
+    cmd.env_clear();
+    let env_pairs: Vec<(String, String)> = match &options.env {
+        Some(entries) => entries
+            .iter()
+            .map(|e| (e.name.clone(), e.value.clone()))
+            .collect(),
+        None => ENV_ALLOWLIST
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v)))
+            .collect(),
+    };
+    for (name, value) in env_pairs {
+        if ENV_ALLOWLIST.contains(&name.as_str()) {
+            cmd.env(name, value);
         }
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -131,17 +150,6 @@ pub fn run_command(options: CommandOptions) -> std::result::Result<CommandResult
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn {}: {}", options.program, e))?;
-
-    if let (Some(input), Some(stdin)) = (options.input.as_ref(), child.stdin.take()) {
-        let mut stdin = stdin;
-        stdin
-            .write_all(input)
-            .map_err(|e| format!("failed to write stdin for {}: {}", options.program, e))?;
-    }
-
     let timeout_ms = options
         .timeout_ms
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -149,6 +157,39 @@ pub fn run_command(options: CommandOptions) -> std::result::Result<CommandResult
     let timeout = Duration::from_millis(timeout_ms.max(1));
     let deadline = Instant::now() + timeout;
     let cap = crate::shell::builtins::MAX_BUILTIN_BYTES;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {}", options.program, e))?;
+
+    if let (Some(input), Some(stdin)) = (options.input.clone(), child.stdin.take()) {
+        let program = options.program.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdin = stdin;
+            let res = stdin
+                .write_all(&input)
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("failed to write stdin for {program}: {e}"));
+            let _ = tx.send(res);
+        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                kill_child_tree(&mut child);
+                return Err(e);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_child_tree(&mut child);
+                return Err(format!("stdin timed out after {timeout_ms} ms"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                kill_child_tree(&mut child);
+                return Err("stdin writer disconnected".to_string());
+            }
+        }
+    }
 
     let stdout_rx = drain_stream(child.stdout.take().expect("stdout piped"), cap);
     let stderr_rx = drain_stream(child.stderr.take().expect("stderr piped"), cap);
@@ -282,5 +323,39 @@ mod tests {
         ));
         let err = res.unwrap_err();
         assert!(err.contains("byte limit"), "{err}");
+    }
+
+    #[test]
+    fn run_command_stdin_write_is_bounded() {
+        let mut o = opts(Some(vec!["-c".into(), "sleep 5".into()]), Some(100.0));
+        // Larger than any pipe buffer: a child that never reads stdin would
+        // otherwise block write_all indefinitely past the wall-clock deadline.
+        o.input = Some(vec![b'x'; 4 * 1024 * 1024]);
+        let err = run_command(o).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn run_command_filters_sensitive_env() {
+        let mut o = opts(Some(vec!["-c".into(), "/usr/bin/env".into()]), None);
+        o.env = Some(vec![
+            EnvEntry { name: "GATEWAY_TOKEN".into(), value: "secret-canary".into() },
+            EnvEntry { name: "APPROVER_TOKEN".into(), value: "secret-canary".into() },
+            EnvEntry { name: "PATH".into(), value: "/usr/bin:/bin".into() },
+        ]);
+        let res = run_command(o).unwrap();
+        let binding = res.output.unwrap();
+        let out = String::from_utf8_lossy(&binding.stdout);
+        assert!(!out.contains("secret-canary"), "child received gateway secret");
+        assert!(out.contains("PATH=/usr/bin:/bin"), "{out}");
+
+        // Inherited (env: None) path must also strip host secrets.
+        unsafe { std::env::set_var("SHELL_SECRET_CANARY_TEST", "secret-canary") };
+        let mut o = opts(Some(vec!["-c".into(), "/usr/bin/env".into()]), None);
+        o.env = None;
+        let res = run_command(o).unwrap();
+        let binding = res.output.unwrap();
+        let out = String::from_utf8_lossy(&binding.stdout);
+        assert!(!out.contains("secret-canary"), "child inherited host secret");
     }
 }
