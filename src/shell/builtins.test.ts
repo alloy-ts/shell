@@ -154,4 +154,23 @@ describe("Shell Builtin Commands", () => {
     expect(shell.exec("git is-repo").stdout.toString().trim()).toBe("true");
     expect(shell.exec("git status").stdout.toString()).toContain("git_dir:");
   });
+
+  test("permittedBuiltins denies unlisted builtins via direct Shell API", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shell-enforce-"));
+    fs.writeFileSync(path.join(dir, "data.txt"), "a b\n");
+    const shell = new Shell({ cwd: dir, nothrow: true,
+      allowHostExecutables: {}, allowLocalExecutables: {},
+      allowPackageScripts: [], allowNodeModulesBin: [],
+      permittedBuiltins: ["echo", "pwd", "ls", "rm", "cat"],
+      protectedPaths: [path.join(dir, "shell")] });
+    fs.mkdirSync(path.join(dir, "shell"));
+    for (const script of ["awk '{print $1}' data.txt", "which sh", "yes boom",
+        "exit 7", "cd .", "repo status", "git status"]) {
+      expect(shell.run(script).exitCode, script).toBe(126);
+    }
+    expect(shell.run("echo ok").exitCode).toBe(0);
+    expect(shell.run("rm -rf shell").exitCode).not.toBe(0);
+    expect(fs.existsSync(path.join(dir, "shell"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

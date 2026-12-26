@@ -45,6 +45,8 @@ pub struct Allowances {
     pub local: HashMap<String, String>,
     pub scripts: Vec<String>,
     pub bins: Vec<String>,
+    pub permitted: Option<Vec<String>>,
+    pub protected: Vec<PathBuf>,
 }
 
 /// Resolve cwd/env from options, falling back to the shell's base config.
@@ -59,7 +61,9 @@ pub fn resolve_cwd_env(
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let mut env = base_env.cloned().unwrap_or_else(|| std::env::vars().collect());
+    let mut env = base_env
+        .cloned()
+        .unwrap_or_else(|| std::env::vars().collect());
     if let Some(opts) = options {
         if let Some(overrides) = &opts.env {
             for (k, v) in overrides {
@@ -83,6 +87,8 @@ pub fn context<'a>(
         allow_local_executables: &allow.local,
         allow_package_scripts: &allow.scripts,
         allow_node_modules_bin: &allow.bins,
+        permitted_builtins: allow.permitted.as_deref(),
+        protected_paths: &allow.protected,
         depth: 0,
     }
 }
@@ -92,7 +98,8 @@ pub fn context<'a>(
 pub fn quote_arg(s: &str) -> String {
     if !s.is_empty()
         && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '=' | ',' | '+')
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '=' | ',' | '+')
         })
     {
         return s.to_string();
@@ -141,7 +148,10 @@ pub fn sync_stdout(result: ExecResult, label: &str, script: &str) -> Result<Buff
         let msg = String::from_utf8_lossy(result.stderr.as_ref());
         return Err(napi::Error::new(
             Status::GenericFailure,
-            format!("{label} failed with exit code {}: {}{}", result.exit_code, script, msg),
+            format!(
+                "{label} failed with exit code {}: {}{}",
+                result.exit_code, script, msg
+            ),
         ));
     }
     Ok(result.stdout)

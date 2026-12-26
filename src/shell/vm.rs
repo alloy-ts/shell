@@ -6,9 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::shell::ast::{CommandNode, LogicalOp, PipelineNode, PipelineSequence, RedirectOp};
-use crate::shell::builtins::{is_builtin, run_builtin};
-use crate::shell::process::{CommandOptions, EnvEntry, run_command};
+use crate::shell::builtins::{is_builtin, is_protected, run_builtin};
 use crate::shell::parser::{SYNTAX_ERROR_EXIT, parse_shell_script};
+use crate::shell::process::{CommandOptions, EnvEntry, run_command};
 
 /// Maximum recursion depth when package scripts invoke other package scripts.
 /// Guards against `"scripts": { "a": "npm run a" }`-style self-referential loops.
@@ -37,6 +37,12 @@ pub struct ExecContext<'a> {
     pub allow_local_executables: &'a HashMap<String, String>,
     pub allow_package_scripts: &'a [String],
     pub allow_node_modules_bin: &'a [String],
+    /// Enforce mode: when Some, only these builtin names may dispatch
+    /// (the signed rule-set list). None = legacy all-builtins behaviour
+    /// for non-enforce callers. Gateway always passes Some.
+    pub permitted_builtins: Option<&'a [String]>,
+    /// Canonical paths builtin writes/redirections must never modify.
+    pub protected_paths: &'a [PathBuf],
     /// Nesting level of package-script execution (0 = top level).
     pub depth: usize,
 }
@@ -117,6 +123,23 @@ pub struct ShellOutput {
 /// Exit code and stderr produced when a command is not permitted by any
 /// allow-surface. 126 mirrors the shell convention for "command found but not
 /// executable".
+fn redir_write_path(
+    cwd: &Path,
+    protected: &[PathBuf],
+    target: &str,
+) -> std::result::Result<PathBuf, ShellOutput> {
+    let p = redir_path(cwd, target)?;
+    if is_protected(&p, protected) {
+        return Err(ShellOutput {
+            stdout: Vec::new(),
+            stderr: format!("shell: refusing to modify protected path {}\n", p.display())
+                .into_bytes(),
+            exit_code: 1,
+        });
+    }
+    Ok(p)
+}
+
 fn redir_path(cwd: &Path, target: &str) -> std::result::Result<PathBuf, ShellOutput> {
     crate::shell::builtins::confined_path(cwd, target).map_err(|e| ShellOutput {
         stdout: Vec::new(),
@@ -228,7 +251,10 @@ fn run_package_script(name: &str, args: &[String], ctx: &ExecContext) -> ShellOu
             };
         }
     };
-    let nested = ExecContext { depth: ctx.depth + 1, ..*ctx };
+    let nested = ExecContext {
+        depth: ctx.depth + 1,
+        ..*ctx
+    };
     execute_pipeline_sequence(&seq, &nested)
 }
 
@@ -295,11 +321,7 @@ fn execute_pipeline(pipeline: &PipelineNode, ctx: &ExecContext) -> ShellOutput {
     }
 }
 
-fn execute_command(
-    cmd: &CommandNode,
-    mut stdin_data: Vec<u8>,
-    ctx: &ExecContext,
-) -> ShellOutput {
+fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext) -> ShellOutput {
     let cwd = ctx.cwd;
     let env_vars = ctx.env;
     if cmd.args.is_empty() {
@@ -312,10 +334,11 @@ fn execute_command(
         }
         // Redirection-only command (e.g. `> out.txt`): the redirections still
         // apply, exactly like in a POSIX shell.
-        let (stdout, stderr) = match apply_redirects(cmd, cwd, Vec::new(), Vec::new()) {
-            Ok(pair) => pair,
-            Err(out) => return out,
-        };
+        let (stdout, stderr) =
+            match apply_redirects(cmd, cwd, ctx.protected_paths, Vec::new(), Vec::new()) {
+                Ok(pair) => pair,
+                Err(out) => return out,
+            };
         return ShellOutput {
             stdout,
             stderr,
@@ -438,9 +461,25 @@ fn execute_command(
         None
     }
 
-    let (stdout, stderr, exit_code) = if is_builtin(prog_name) {
+    let builtin_permitted = is_builtin(prog_name)
+        && ctx
+            .permitted_builtins
+            .map_or(true, |list| list.iter().any(|b| b == prog_name));
+    let (stdout, stderr, exit_code) = if is_builtin(prog_name) && !builtin_permitted {
+        // Enforce mode: builtin exists in the VM but is not in the signed
+        // permitted list (awk/which/yes/exit/cd/repo/git, fusevm extras).
+        let d = denied_output(prog_name);
+        (d.stdout, d.stderr, d.exit_code)
+    } else if is_builtin(prog_name) {
         let git_executable = ctx.allow_host_executables.get("git").map(String::as_str);
-        if let Some(res) = run_builtin(prog_name, args, &stdin_data, cwd, git_executable) {
+        if let Some(res) = run_builtin(
+            prog_name,
+            args,
+            &stdin_data,
+            cwd,
+            git_executable,
+            ctx.protected_paths,
+        ) {
             (res.stdout, res.stderr, res.exit_code)
         } else {
             resolve_non_builtin(prog_name, args, &stdin_data, &effective_env, ctx).unwrap_or_else(
@@ -460,7 +499,7 @@ fn execute_command(
     };
 
     // Process output redirections
-    let (stdout, stderr) = match apply_redirects(cmd, cwd, stdout, stderr) {
+    let (stdout, stderr) = match apply_redirects(cmd, cwd, ctx.protected_paths, stdout, stderr) {
         Ok(pair) => pair,
         Err(out) => return out,
     };
@@ -478,18 +517,19 @@ fn execute_command(
 fn apply_redirects(
     cmd: &CommandNode,
     cwd: &Path,
+    protected: &[PathBuf],
     mut stdout: Vec<u8>,
     mut stderr: Vec<u8>,
 ) -> Result<(Vec<u8>, Vec<u8>), ShellOutput> {
     for redir in &cmd.redirects {
         match redir.op {
             RedirectOp::OutputTruncate => {
-                let file_path = redir_path(cwd, &redir.target)?;
+                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 let _ = fs::write(file_path, &stdout);
                 stdout.clear();
             }
             RedirectOp::OutputAppend => {
-                let file_path = redir_path(cwd, &redir.target)?;
+                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 if let Ok(mut f) = fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -501,12 +541,12 @@ fn apply_redirects(
                 stdout.clear();
             }
             RedirectOp::StderrTruncate => {
-                let file_path = redir_path(cwd, &redir.target)?;
+                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 let _ = fs::write(file_path, &stderr);
                 stderr.clear();
             }
             RedirectOp::StderrAppend => {
-                let file_path = redir_path(cwd, &redir.target)?;
+                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 if let Ok(mut f) = fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -518,7 +558,7 @@ fn apply_redirects(
                 stderr.clear();
             }
             RedirectOp::BothTruncate => {
-                let file_path = redir_path(cwd, &redir.target)?;
+                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 let mut combined = stdout.clone();
                 combined.extend_from_slice(&stderr);
                 let _ = fs::write(file_path, combined);
@@ -526,7 +566,7 @@ fn apply_redirects(
                 stderr.clear();
             }
             RedirectOp::BothAppend => {
-                let file_path = redir_path(cwd, &redir.target)?;
+                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 if let Ok(mut f) = fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -601,6 +641,8 @@ mod tests {
         allow_local: HashMap<String, String>,
         allow_scripts: Vec<String>,
         allow_bin: Vec<String>,
+        permitted: Option<Vec<String>>,
+        protected: Vec<PathBuf>,
     }
 
     impl TestCtx {
@@ -611,6 +653,8 @@ mod tests {
                 allow_local: HashMap::new(),
                 allow_scripts: Vec::new(),
                 allow_bin: Vec::new(),
+                permitted: None,
+                protected: Vec::new(),
             }
         }
 
@@ -623,6 +667,8 @@ mod tests {
                 allow_local_executables: &self.allow_local,
                 allow_package_scripts: &self.allow_scripts,
                 allow_node_modules_bin: &self.allow_bin,
+                permitted_builtins: self.permitted.as_deref(),
+                protected_paths: &self.protected,
                 depth: 0,
             };
             execute_pipeline_sequence(&seq, &ctx)
@@ -707,7 +753,12 @@ mod tests {
         let mut ctx = TestCtx::new(&dir);
         ctx.allow_scripts = vec!["greet".to_string()];
         let out = ctx.run("greet extra");
-        assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "script-body extra"
@@ -761,7 +812,12 @@ mod tests {
         ctx.allow_scripts = vec!["all".to_string()];
         ctx.allow_bin = vec!["hello".to_string()];
         let out = ctx.run("all");
-        assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         // The script body is `echo start && hello`; both commands contribute
         // to the output, and the .bin tool's output proves it ran inside the
         // script.
@@ -795,7 +851,12 @@ mod tests {
         let mut ctx = TestCtx::new(&dir);
         ctx.allow_bin = vec!["mytool".to_string()];
         let out = ctx.run("mytool");
-        assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bin-tool");
     }
 
@@ -841,7 +902,12 @@ mod tests {
         let mut ctx = TestCtx::new(&nested);
         ctx.allow_bin = vec!["upstream".to_string()];
         let out = ctx.run("upstream");
-        assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from-root");
     }
 
@@ -849,15 +915,17 @@ mod tests {
     fn local_executable_runs_when_allowed() {
         let dir = temp_dir("local");
         #[cfg(unix)]
-        write_exec(
-            &dir.join("scripts/dev.sh"),
-            "#!/bin/sh\necho local-tool\n",
-        );
+        write_exec(&dir.join("scripts/dev.sh"), "#!/bin/sh\necho local-tool\n");
         let mut ctx = TestCtx::new(&dir);
         ctx.allow_local
             .insert("tool".to_string(), "scripts/dev.sh".to_string());
         let out = ctx.run("tool");
-        assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "local-tool");
     }
 
@@ -876,10 +944,7 @@ mod tests {
     fn local_executable_not_in_allowlist_denied() {
         let dir = temp_dir("local-deny");
         #[cfg(unix)]
-        write_exec(
-            &dir.join("scripts/dev.sh"),
-            "#!/bin/sh\necho local-tool\n",
-        );
+        write_exec(&dir.join("scripts/dev.sh"), "#!/bin/sh\necho local-tool\n");
         let ctx = TestCtx::new(&dir);
         let out = ctx.run("tool");
         assert_eq!(out.exit_code, 126);
@@ -948,5 +1013,65 @@ mod tests {
         let ctx = TestCtx::new(&dir);
         let seq = parse_shell_script("echo one & echo two");
         assert!(seq.is_err(), "background operator must be a syntax error");
+    }
+
+    #[test]
+    fn permitted_builtins_denies_unlisted() {
+        let dir = temp_dir("permitted");
+        fs::write(dir.join("data.txt"), "a b\n").unwrap();
+        let mut ctx = TestCtx::new(&dir);
+        ctx.permitted = Some(vec![
+            "echo".into(),
+            "pwd".into(),
+            "ls".into(),
+            "rm".into(),
+            "cat".into(),
+        ]);
+        for script in [
+            "awk '{print $1}' data.txt",
+            "which sh",
+            "yes boom",
+            "exit 7",
+            "cd .",
+            "repo status",
+            "git status",
+        ] {
+            assert_eq!(ctx.run(script).exit_code, 126, "{script}");
+        }
+        assert_eq!(ctx.run("echo ok").exit_code, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protected_paths_refuse_rm_and_truncate() {
+        let dir = temp_dir("protected");
+        let pkg = dir.join("shell");
+        fs::create_dir_all(pkg.join("rules")).unwrap();
+        fs::write(pkg.join("rules/exec-allowlist.v1.json"), "{}").unwrap();
+        let mut ctx = TestCtx::new(&dir);
+        ctx.protected = vec![fs::canonicalize(&pkg).unwrap()];
+        assert_ne!(ctx.run("rm -rf shell").exit_code, 0);
+        assert!(pkg.exists());
+        assert_ne!(ctx.run("> shell/rules/exec-allowlist.v1.json").exit_code, 0);
+        assert_eq!(
+            fs::read_to_string(pkg.join("rules/exec-allowlist.v1.json")).unwrap(),
+            "{}"
+        );
+        assert_ne!(ctx.run("touch shell/new.txt").exit_code, 0);
+        assert_ne!(ctx.run("mv shell shell.bak").exit_code, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ls_output_capped() {
+        let dir = temp_dir("lscap");
+        for i in 0..6000 {
+            fs::write(dir.join(format!("file-{i:05}-{}", "x".repeat(240))), "").unwrap();
+        }
+        let ctx = TestCtx::new(&dir);
+        let out = ctx.run("ls");
+        assert!(out.stdout.len() <= crate::shell::builtins::MAX_BUILTIN_BYTES);
+        assert_ne!(out.exit_code, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
