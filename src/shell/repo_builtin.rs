@@ -2,13 +2,36 @@
 //! monorepo's gix-backed repository module.
 
 use crate::shell::builtins::{BuiltinResult, confined_path};
+use crate::shell::process::{CommandOptions, outcome_from_command_result, run_command};
 use std::path::Path;
-use std::process::Command;
+
+struct GitOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
 
 /// `git` must come from `allowHostExecutables["git"]` — like every other
 /// external executable, this builtin may never resolve it from PATH.
-fn run_git(git: &str, cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new(git).args(args).current_dir(cwd).output()
+/// All spawns go through `process::run_command` so the timeout and output cap
+/// apply uniformly (no second, unguarded spawn path).
+fn run_git(git: &str, cwd: &Path, args: &[&str]) -> Result<GitOutput, String> {
+    let result = run_command(CommandOptions {
+        program: git.to_string(),
+        args: Some(args.iter().map(|s| (*s).to_string()).collect()),
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        env: None,
+        input: None,
+        timeout_ms: None,
+        cleanup_timeout_ms: None,
+        limits: None,
+    })?;
+    let (stdout, stderr, code) = outcome_from_command_result(result);
+    Ok(GitOutput {
+        success: code == 0,
+        stdout,
+        stderr,
+    })
 }
 
 fn ok(stdout: Vec<u8>) -> BuiltinResult {
@@ -61,12 +84,12 @@ is-bare          Check if repository is bare\n";
 
     match subcmd {
         "status" => match run_git(git, cwd, &["rev-parse", "--absolute-git-dir"]) {
-            Ok(out) if out.status.success() => {
+            Ok(out) if out.success => {
                 let git_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let mut text = format!("git_dir: {}\n", git_dir);
 
                 if let Ok(out) = run_git(git, cwd, &["rev-parse", "--show-toplevel"]) {
-                    if out.status.success() {
+                    if out.success {
                         let work_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         text.push_str(&format!("work_dir: {}\n", work_dir));
                     }
@@ -76,7 +99,7 @@ is-bare          Check if repository is bare\n";
                     text.push_str(&format!("is_empty: {}\n", is_empty));
                 }
                 if let Ok(out) = run_git(git, cwd, &["rev-parse", "HEAD"]) {
-                    if out.status.success() {
+                    if out.success {
                         let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         text.push_str(&format!("head: {}\n", head));
                     }
@@ -100,13 +123,8 @@ is-bare          Check if repository is bare\n";
             };
             let target_str = target.to_string_lossy().to_string();
 
-            match Command::new(git)
-                .args(["init", "--initial-branch=main"])
-                .arg(&target_str)
-                .current_dir(cwd)
-                .output()
-            {
-                Ok(out) if out.status.success() => ok(
+            match run_git(git, cwd, &["init", "--initial-branch=main", &target_str]) {
+                Ok(out) if out.success => ok(
                     format!("Initialized repository at {}\n", target_str).into_bytes(),
                 ),
                 Ok(out) => fail(format!(
@@ -117,7 +135,7 @@ is-bare          Check if repository is bare\n";
             }
         }
         "head" => match run_git(git, cwd, &["rev-parse", "HEAD"]) {
-            Ok(out) if out.status.success() => {
+            Ok(out) if out.success => {
                 ok(format!("{}\n", String::from_utf8_lossy(&out.stdout).trim()).into_bytes())
             }
             Ok(out) => fail(format!(
@@ -134,15 +152,12 @@ is-bare          Check if repository is bare\n";
                     Err(e) => return fail(format!("repo is-repo: {e}\n")),
                 },
             };
-            let result = Command::new(git)
-                .args(["rev-parse", "--is-inside-work-tree"])
-                .current_dir(target)
-                .output();
-            let is_repo = matches!(result, Ok(ref out) if out.status.success());
+            let result = run_git(git, &target, &["rev-parse", "--is-inside-work-tree"]);
+            let is_repo = matches!(result, Ok(ref out) if out.success);
             ok(format!("{}\n", is_repo).into_bytes())
         }
         "is-bare" => match run_git(git, cwd, &["rev-parse", "--is-bare-repository"]) {
-            Ok(out) if out.status.success() => {
+            Ok(out) if out.success => {
                 ok(format!("{}\n", String::from_utf8_lossy(&out.stdout).trim()).into_bytes())
             }
             Ok(out) => fail(format!(
