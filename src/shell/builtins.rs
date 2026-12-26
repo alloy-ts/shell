@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_BUILTIN_BYTES: usize = 1024 * 1024;
 const MAX_SEQ_COUNT: i128 = 100_000;
 
-/// Read at most `cap` bytes; Err(String) if the file is larger than cap.
+/// Read at most `cap` bytes; Err(()) if the file is larger than cap.
 pub fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, String> {
     let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -28,6 +28,31 @@ pub fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, Stri
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
+}
+
+/// Write (truncate or append) refusing to follow a final-component symlink
+/// (O_NOFOLLOW on Unix): closes the check-then-open race where the target
+/// is swapped for a link after confined_path resolved it.
+pub fn write_nofollow(path: &Path, bytes: &[u8], append: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)
 }
 
 fn canonical_root(cwd: &Path) -> PathBuf {
@@ -74,7 +99,7 @@ pub fn confined_path(cwd: &Path, target: &str) -> std::result::Result<PathBuf, S
     // Resolve symlinks in the longest existing ancestor so a link inside cwd
     // cannot point out of the sandbox.
     let mut ancestor = joined.as_path();
-    while !ancestor.exists() {
+    while ancestor.symlink_metadata().is_err() {
         match ancestor.parent() {
             Some(parent) => ancestor = parent,
             None => return Err(denied_path(target)),
@@ -97,6 +122,57 @@ pub fn confined_path(cwd: &Path, target: &str) -> std::result::Result<PathBuf, S
     }
 }
 
+/// Like confined_path but does NOT resolve a final-component symlink:
+/// rm/mv must act on the link itself, not its target. Parent components
+/// are canonicalised and must stay inside root; a dangling final link is
+/// returned as-is (removing/moving it is safe), while a dangling link in
+/// a parent component fails canonicalize and is denied.
+pub fn confined_path_link(cwd: &Path, target: &str) -> std::result::Result<PathBuf, String> {
+    let root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let rel = Path::new(target);
+    if rel.is_absolute() {
+        return Err(denied_path(target));
+    }
+    let mut joined = root.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => joined.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !joined.pop() || !joined.starts_with(&root) {
+                    return Err(denied_path(target));
+                }
+            }
+            _ => return Err(denied_path(target)),
+        }
+    }
+    if joined == root {
+        return Ok(root);
+    }
+    let parent = joined.parent().ok_or_else(|| denied_path(target))?;
+    let name = joined.file_name().ok_or_else(|| denied_path(target))?;
+    // Canonicalise parent via its longest present ancestor (symlink_metadata,
+    // so a dangling parent link is present and canonicalize then fails).
+    let mut ancestor = parent;
+    while ancestor.symlink_metadata().is_err() {
+        match ancestor.parent() {
+            Some(p) => ancestor = p,
+            None => return Err(denied_path(target)),
+        }
+    }
+    let canonical = fs::canonicalize(ancestor).map_err(|_| denied_path(target))?;
+    let suffix = parent.strip_prefix(ancestor).unwrap_or(Path::new(""));
+    let final_parent = if suffix.as_os_str().is_empty() {
+        canonical
+    } else {
+        canonical.join(suffix)
+    };
+    if !final_parent.starts_with(&root) {
+        return Err(denied_path(target));
+    }
+    Ok(final_parent.join(name))
+}
+
 fn path_denied(command: &str, target: &str) -> BuiltinResult {
     BuiltinResult {
         exit_code: 1,
@@ -113,7 +189,7 @@ pub fn resolve_protected(paths: &[String]) -> Vec<PathBuf> {
         .map(|p| {
             let path = Path::new(p);
             let mut ancestor = path;
-            while !ancestor.exists() {
+            while ancestor.symlink_metadata().is_err() {
                 match ancestor.parent() {
                     Some(parent) => ancestor = parent,
                     None => break,
@@ -624,7 +700,7 @@ fn builtin_rm(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
                 }
             }
         } else {
-            match confined_path(cwd, arg) {
+            match confined_path_link(cwd, arg) {
                 Ok(path) => targets.push(path),
                 Err(_) => return path_denied("rm", arg),
             }
@@ -650,7 +726,11 @@ fn builtin_rm(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
     let mut stderr = Vec::new();
 
     for target in targets {
-        if target.is_dir() {
+        let is_real_dir = target
+            .symlink_metadata()
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        if is_real_dir {
             if recursive {
                 if let Err(e) = fs::remove_dir_all(&target) {
                     if !force {
@@ -666,7 +746,7 @@ fn builtin_rm(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
                     format!("rm: {}: is a directory\n", target.display()).as_bytes(),
                 );
             }
-        } else if target.is_file() || target.is_symlink() {
+        } else if target.symlink_metadata().is_ok() {
             if let Err(e) = fs::remove_file(&target) {
                 if !force {
                     exit_code = 1;
@@ -1021,12 +1101,7 @@ fn builtin_touch(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinR
         if is_protected(&path, protected) {
             return protected_denied("touch", &path);
         }
-        if let Err(e) = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-        {
+        if let Err(e) = write_nofollow(&path, &[], true) {
             exit_code = 1;
             stderr.extend_from_slice(format!("touch: {}: {}\n", path.display(), e).as_bytes());
         }
@@ -1122,7 +1197,7 @@ fn builtin_mv(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
     }
 
     let sources = &args[..args.len() - 1];
-    let dest = match confined_path(cwd, &args[args.len() - 1]) {
+    let dest = match confined_path_link(cwd, &args[args.len() - 1]) {
         Ok(p) => p,
         Err(_) => return path_denied("mv", &args[args.len() - 1]),
     };
@@ -1130,7 +1205,11 @@ fn builtin_mv(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
     let mut exit_code = 0;
     let mut stderr = Vec::new();
 
-    if sources.len() > 1 && !dest.is_dir() {
+    let dest_is_dir = dest
+        .symlink_metadata()
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    if sources.len() > 1 && !dest_is_dir {
         return BuiltinResult {
             exit_code: 1,
             stdout: Vec::new(),
@@ -1140,7 +1219,7 @@ fn builtin_mv(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
 
     let root = canonical_root(cwd);
     for src in sources {
-        let src_path = match confined_path(cwd, src) {
+        let src_path = match confined_path_link(cwd, src) {
             Ok(p) => p,
             Err(_) => return path_denied("mv", src),
         };
@@ -1154,7 +1233,7 @@ fn builtin_mv(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
                 stderr: b"mv: refusing to move cwd root\n".to_vec(),
             };
         }
-        let target_path = if dest.is_dir() {
+        let target_path = if dest_is_dir {
             dest.join(src_path.file_name().unwrap_or_default())
         } else {
             dest.clone()
@@ -1392,6 +1471,69 @@ mod tests {
         let r = builtin_mv(&[".".to_string(), "sub".to_string()], &root, &[]);
         assert_eq!(r.exit_code, 1);
         assert!(root.join("keep.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_write_denied_new_file_allowed() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("dangling");
+        let outside = temp_root("dangling-outside");
+        // Dangling link to a not-yet-existing outside file.
+        symlink(outside.join("newfile"), root.join("link")).unwrap();
+        assert!(confined_path(&root, "link").is_err());
+        let r = builtin_touch(&["link".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 1);
+        assert!(!outside.join("newfile").exists());
+        // Dangling link into a protected dir inside root.
+        let pkg = root.join("shell");
+        fs::create_dir_all(&pkg).unwrap();
+        symlink(pkg.join("rules.json"), root.join("plink")).unwrap();
+        assert!(confined_path(&root, "plink").is_err());
+        // Plain new file still allowed.
+        assert!(confined_path(&root, "fresh.txt").is_ok());
+        let r = builtin_touch(&["fresh.txt".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 0);
+        assert!(root.join("fresh.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mv_created_dangling_link_denied_and_rm_link_keeps_target() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("mvlink");
+        fs::create_dir_all(root.join("p/q")).unwrap();
+        // p/q/l -> ../../newfile resolves inside root (root/newfile);
+        // moving p/q to q makes it q/l -> ../../newfile = outside root.
+        symlink("../../newfile", root.join("p/q/l")).unwrap();
+        let r = builtin_mv(&["p/q".to_string(), "q".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(confined_path(&root, "q/l").is_err());
+        let r = builtin_touch(&["q/l".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 1);
+        assert!(!root.parent().unwrap().join("newfile").exists());
+        // rm of a link removes the link, not the target.
+        fs::write(root.join("real.txt"), "keep").unwrap();
+        symlink("real.txt", root.join("alias")).unwrap();
+        let r = builtin_rm(&["alias".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(fs::read_to_string(root.join("real.txt")).unwrap(), "keep");
+        assert!(root.join("alias").symlink_metadata().is_err());
+        // mv of a link moves the link itself.
+        symlink("real.txt", root.join("alias2")).unwrap();
+        let r = builtin_mv(&["alias2".to_string(), "moved".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 0);
+        assert!(
+            root.join("moved")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(root.join("real.txt")).unwrap(), "keep");
         fs::remove_dir_all(root).unwrap();
     }
 

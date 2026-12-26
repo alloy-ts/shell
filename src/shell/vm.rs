@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::shell::ast::{CommandNode, LogicalOp, PipelineNode, PipelineSequence, RedirectOp};
-use crate::shell::builtins::{is_builtin, is_protected, run_builtin};
+use crate::shell::builtins::{
+    MAX_BUILTIN_BYTES, is_builtin, is_protected, read_capped, run_builtin, write_nofollow,
+};
 use crate::shell::parser::{SYNTAX_ERROR_EXIT, parse_shell_script};
 use crate::shell::process::{CommandOptions, EnvEntry, run_command};
 
@@ -279,25 +281,27 @@ pub fn execute_pipeline_sequence(sequence: &PipelineSequence, ctx: &ExecContext)
         }
 
         let output = execute_pipeline(pipeline, ctx);
+        last_exit_code = output.exit_code;
         // A shell concatenates the output of every command in a sequence —
         // only the last *stage of a pipeline* produces that pipeline's stdout.
-        // Bound cumulative output so a long sequence cannot OOM the host.
-        if last_stdout.len().saturating_add(output.stdout.len())
-            > crate::shell::builtins::MAX_BUILTIN_BYTES
-            || last_stderr.len().saturating_add(output.stderr.len())
-                > crate::shell::builtins::MAX_BUILTIN_BYTES
+        // Total accumulated output is capped: per-command caps alone let
+        // `cat f; cat f; ...` grow native memory without bound.
+        if last_stdout.len() + last_stderr.len() + output.stdout.len() + output.stderr.len()
+            > MAX_BUILTIN_BYTES
         {
+            last_stderr.extend_from_slice(
+                format!(
+                    "shell: total output exceeds {} byte limit\n",
+                    MAX_BUILTIN_BYTES
+                )
+                .as_bytes(),
+            );
             return ShellOutput {
                 stdout: last_stdout,
-                stderr: format!(
-                    "shell: sequence output exceeds {} byte limit\n",
-                    crate::shell::builtins::MAX_BUILTIN_BYTES
-                )
-                .into_bytes(),
+                stderr: last_stderr,
                 exit_code: 1,
             };
         }
-        last_exit_code = output.exit_code;
         last_stdout.extend_from_slice(&output.stdout);
         last_stderr.extend_from_slice(&output.stderr);
     }
@@ -324,15 +328,14 @@ fn execute_pipeline(pipeline: &PipelineNode, ctx: &ExecContext) -> ShellOutput {
             last_stdout = res.stdout;
             last_stderr.extend_from_slice(&res.stderr);
         } else {
-            if res.stdout.len() > crate::shell::builtins::MAX_BUILTIN_BYTES
-                || last_stderr.len().saturating_add(res.stderr.len())
-                    > crate::shell::builtins::MAX_BUILTIN_BYTES
+            if res.stdout.len() > MAX_BUILTIN_BYTES
+                || last_stderr.len().saturating_add(res.stderr.len()) > MAX_BUILTIN_BYTES
             {
                 return ShellOutput {
                     stdout: Vec::new(),
                     stderr: format!(
                         "shell: pipeline output exceeds {} byte limit\n",
-                        crate::shell::builtins::MAX_BUILTIN_BYTES
+                        MAX_BUILTIN_BYTES
                     )
                     .into_bytes(),
                     exit_code: 1,
@@ -382,17 +385,37 @@ fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext
         effective_env.insert(k.clone(), v.clone());
     }
 
-    // Process input redirections `<`
+    let prog_name = &cmd.args[0];
+    let args = &cmd.args[1..];
+
+    // Permission check BEFORE any redirection: a denied command (126)
+    // must not read `<` input nor truncate `>` targets.
+    let builtin_permitted = is_builtin(prog_name)
+        && ctx
+            .permitted_builtins
+            .map_or(true, |list| list.iter().any(|b| b == prog_name));
+    if is_builtin(prog_name) && !builtin_permitted {
+        return denied_output(prog_name);
+    }
+    if !is_builtin(prog_name)
+        && !ctx.allow_host_executables.contains_key(prog_name)
+        && !ctx.allow_local_executables.contains_key(prog_name)
+        && !(allow_list_permits(ctx.allow_package_scripts, prog_name)
+            && read_package_script(cwd, prog_name).is_some())
+        && !(allow_list_permits(ctx.allow_node_modules_bin, prog_name)
+            && resolve_node_modules_bin(cwd, prog_name).is_some())
+    {
+        return denied_output(prog_name);
+    }
+
+    // Process input redirections `<` (capped read, after permission check)
     for redir in &cmd.redirects {
         if matches!(redir.op, RedirectOp::Input) {
             let file_path = match redir_path(cwd, &redir.target) {
                 Ok(p) => p,
                 Err(out) => return out,
             };
-            match crate::shell::builtins::read_capped(
-                &file_path,
-                crate::shell::builtins::MAX_BUILTIN_BYTES,
-            ) {
+            match read_capped(&file_path, MAX_BUILTIN_BYTES) {
                 Ok(bytes) => stdin_data = bytes,
                 Err(e) => {
                     return ShellOutput {
@@ -404,9 +427,6 @@ fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext
             }
         }
     }
-
-    let prog_name = &cmd.args[0];
-    let args = &cmd.args[1..];
 
     // Resolution order:
     //   1. shell builtins (always permitted)
@@ -494,16 +514,8 @@ fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext
         None
     }
 
-    let builtin_permitted = is_builtin(prog_name)
-        && ctx
-            .permitted_builtins
-            .map_or(true, |list| list.iter().any(|b| b == prog_name));
-    let (stdout, stderr, exit_code) = if is_builtin(prog_name) && !builtin_permitted {
-        // Enforce mode: builtin exists in the VM but is not in the signed
-        // permitted list (awk/which/yes/exit/cd/repo/git, fusevm extras).
-        let d = denied_output(prog_name);
-        (d.stdout, d.stderr, d.exit_code)
-    } else if is_builtin(prog_name) {
+    let mut denied = false;
+    let (stdout, stderr, exit_code) = if is_builtin(prog_name) {
         let git_executable = ctx.allow_host_executables.get("git").map(String::as_str);
         if let Some(res) = run_builtin(
             prog_name,
@@ -517,6 +529,7 @@ fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext
         } else {
             resolve_non_builtin(prog_name, args, &stdin_data, &effective_env, ctx).unwrap_or_else(
                 || {
+                    denied = true;
                     let d = denied_output(prog_name);
                     (d.stdout, d.stderr, d.exit_code)
                 },
@@ -525,12 +538,20 @@ fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext
     } else {
         resolve_non_builtin(prog_name, args, &stdin_data, &effective_env, ctx).unwrap_or_else(
             || {
+                denied = true;
                 let d = denied_output(prog_name);
                 (d.stdout, d.stderr, d.exit_code)
             },
         )
     };
 
+    if denied {
+        return ShellOutput {
+            stdout,
+            stderr,
+            exit_code,
+        };
+    }
     // Process output redirections
     let (stdout, stderr) = match apply_redirects(cmd, cwd, ctx.protected_paths, stdout, stderr) {
         Ok(pair) => pair,
@@ -554,54 +575,49 @@ fn apply_redirects(
     mut stdout: Vec<u8>,
     mut stderr: Vec<u8>,
 ) -> Result<(Vec<u8>, Vec<u8>), ShellOutput> {
-    let write_err = |path: &Path, e: std::io::Error| ShellOutput {
-        stdout: Vec::new(),
-        stderr: format!("shell: cannot write {}: {}\n", path.display(), e).into_bytes(),
-        exit_code: 1,
-    };
-    let append = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        f.write_all(bytes)
-    };
-
+    fn write_redir(
+        cwd: &Path,
+        protected: &[PathBuf],
+        target: &str,
+        bytes: &[u8],
+        append: bool,
+    ) -> Result<(), ShellOutput> {
+        let file_path = redir_write_path(cwd, protected, target)?;
+        write_nofollow(&file_path, bytes, append).map_err(|e| ShellOutput {
+            stdout: Vec::new(),
+            stderr: format!("shell: {}: {}\n", file_path.display(), e).into_bytes(),
+            exit_code: 1,
+        })
+    }
     for redir in &cmd.redirects {
         match redir.op {
             RedirectOp::OutputTruncate => {
-                let file_path = redir_write_path(cwd, protected, &redir.target)?;
-                fs::write(&file_path, &stdout).map_err(|e| write_err(&file_path, e))?;
+                write_redir(cwd, protected, &redir.target, &stdout, false)?;
                 stdout.clear();
             }
             RedirectOp::OutputAppend => {
-                let file_path = redir_write_path(cwd, protected, &redir.target)?;
-                append(&file_path, &stdout).map_err(|e| write_err(&file_path, e))?;
+                write_redir(cwd, protected, &redir.target, &stdout, true)?;
                 stdout.clear();
             }
             RedirectOp::StderrTruncate => {
-                let file_path = redir_write_path(cwd, protected, &redir.target)?;
-                fs::write(&file_path, &stderr).map_err(|e| write_err(&file_path, e))?;
+                write_redir(cwd, protected, &redir.target, &stderr, false)?;
                 stderr.clear();
             }
             RedirectOp::StderrAppend => {
-                let file_path = redir_write_path(cwd, protected, &redir.target)?;
-                append(&file_path, &stderr).map_err(|e| write_err(&file_path, e))?;
+                write_redir(cwd, protected, &redir.target, &stderr, true)?;
                 stderr.clear();
             }
             RedirectOp::BothTruncate => {
-                let file_path = redir_write_path(cwd, protected, &redir.target)?;
                 let mut combined = stdout.clone();
                 combined.extend_from_slice(&stderr);
-                fs::write(&file_path, combined).map_err(|e| write_err(&file_path, e))?;
+                write_redir(cwd, protected, &redir.target, &combined, false)?;
                 stdout.clear();
                 stderr.clear();
             }
             RedirectOp::BothAppend => {
-                let file_path = redir_write_path(cwd, protected, &redir.target)?;
-                append(&file_path, &stdout).map_err(|e| write_err(&file_path, e))?;
-                append(&file_path, &stderr).map_err(|e| write_err(&file_path, e))?;
+                let mut combined = stdout.clone();
+                combined.extend_from_slice(&stderr);
+                write_redir(cwd, protected, &redir.target, &combined, true)?;
                 stdout.clear();
                 stderr.clear();
             }
@@ -1089,6 +1105,66 @@ mod tests {
     }
 
     #[test]
+    fn denied_command_does_not_truncate_redirect_target() {
+        let dir = temp_dir("denied-redir");
+        fs::write(dir.join("notes.txt"), "keep me").unwrap();
+        let mut ctx = TestCtx::new(&dir);
+        ctx.permitted = Some(vec!["echo".into(), "cat".into()]);
+        let out = ctx.run("awk x > notes.txt");
+        assert_eq!(out.exit_code, 126);
+        assert_eq!(
+            fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        // Non-builtin denied likewise.
+        let out = ctx.run("curl example > notes.txt");
+        assert_eq!(out.exit_code, 126);
+        assert_eq!(
+            fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_redirect_capped_and_sequence_output_capped() {
+        let dir = temp_dir("caps");
+        let f = fs::File::create(dir.join("huge.bin")).unwrap();
+        f.set_len(4 * 1024 * 1024).unwrap();
+        drop(f);
+        let ctx = TestCtx::new(&dir);
+        let out = ctx.run("cat < huge.bin");
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stdout.len() <= MAX_BUILTIN_BYTES);
+        // Chaining: 3 x ~600 KiB cats exceed the 1 MiB total cap.
+        fs::write(dir.join("mid.txt"), "x".repeat(600 * 1024)).unwrap();
+        let out = ctx.run("cat mid.txt; cat mid.txt; cat mid.txt");
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stdout.len() + out.stderr.len() <= MAX_BUILTIN_BYTES + 128);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirect_write_error_is_exit_1_and_dangling_link_denied() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("redir-err");
+        fs::create_dir_all(dir.join("adir")).unwrap();
+        let ctx = TestCtx::new(&dir);
+        // Writing onto a directory fails; must surface as exit 1, not success.
+        let out = ctx.run("echo hi > adir");
+        assert_eq!(out.exit_code, 1);
+        // Dangling symlink redirect target outside root: denied, nothing created.
+        let outside = temp_dir("redir-outside");
+        symlink(outside.join("newfile"), dir.join("link")).unwrap();
+        let out = ctx.run("echo hi > link");
+        assert_ne!(out.exit_code, 0);
+        assert!(!outside.join("newfile").exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
     fn ls_output_capped() {
         let dir = temp_dir("lscap");
         for i in 0..6000 {
@@ -1098,42 +1174,6 @@ mod tests {
         let out = ctx.run("ls");
         assert!(out.stdout.len() <= crate::shell::builtins::MAX_BUILTIN_BYTES);
         assert_ne!(out.exit_code, 0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn failed_redirect_reports_error() {
-        let dir = temp_dir("redirerr");
-        let ctx = TestCtx::new(&dir);
-        let out = ctx.run("echo data > missing/dir/file.txt");
-        assert_ne!(out.exit_code, 0);
-        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write"));
-        let out = ctx.run("echo data >> missing/dir/file.txt");
-        assert_ne!(out.exit_code, 0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn input_redirect_is_bounded() {
-        let dir = temp_dir("redircap");
-        let big = vec![b'x'; crate::shell::builtins::MAX_BUILTIN_BYTES + 1];
-        fs::write(dir.join("big.bin"), big).unwrap();
-        let ctx = TestCtx::new(&dir);
-        let out = ctx.run("cat < big.bin");
-        assert_ne!(out.exit_code, 0);
-        assert!(out.stdout.len() <= crate::shell::builtins::MAX_BUILTIN_BYTES);
-        assert!(String::from_utf8_lossy(&out.stderr).contains("byte limit"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sequence_output_is_bounded() {
-        let dir = temp_dir("seqcap");
-        let ctx = TestCtx::new(&dir);
-        let out = ctx.run("seq 1 100000; seq 1 100000");
-        assert_ne!(out.exit_code, 0);
-        assert!(out.stdout.len() <= crate::shell::builtins::MAX_BUILTIN_BYTES);
-        assert!(String::from_utf8_lossy(&out.stderr).contains("byte limit"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
