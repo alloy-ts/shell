@@ -10,6 +10,12 @@ use std::path::{Component, Path, PathBuf};
 /// gateway executor's 1 MiB cap. Reads stream or stop at this bound;
 /// a huge file in the cwd root must not OOM the host process.
 pub const MAX_BUILTIN_BYTES: usize = 1024 * 1024;
+/// Total bytes one grep/wc invocation may scan across all its file (and
+/// stdin) inputs. Their output is already capped at MAX_BUILTIN_BYTES,
+/// but without this a multi-GB file (or many files) could keep the
+/// worker busy scanning long after the output bound is satisfied.
+/// Exceeding it is an error (non-zero exit), never a silent truncation.
+pub const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SEQ_COUNT: i128 = 100_000;
 
 /// Open `path` for reading without following a final-component symlink
@@ -60,14 +66,33 @@ pub fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, Stri
 /// Write (truncate or append) refusing to follow a final-component symlink
 /// (O_NOFOLLOW on Unix): closes the check-then-open race where the target
 /// is swapped for a link after confined_path resolved it.
+///
+/// O_NONBLOCK (Unix) keeps the open itself from blocking on a FIFO with
+/// no reader, and the regular-file check then rejects FIFOs/devices
+/// before any write can block the worker or reach a device — the write
+/// counterpart of `open_regular_nofollow`. An existing non-regular
+/// target is rejected before the open (symlink_metadata, so a link is
+/// rejected as itself) so a FIFO reader is not even handed an EOF and
+/// a device is not opened; the post-open check stays authoritative for
+/// a target created/swapped in between. Truncation is deferred to
+/// `set_len(0)` after that check so a non-regular target is never
+/// truncated at open time; for a regular file the result is identical
+/// (the fresh fd's offset is 0). O_NONBLOCK has no effect on regular
+/// files, so normal write/append/truncate are unchanged.
 pub fn write_nofollow(path: &Path, bytes: &[u8], append: bool) -> std::io::Result<()> {
     use std::io::Write;
+    if let Ok(meta) = path.symlink_metadata()
+        && !meta.is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut opts = fs::OpenOptions::new();
     opts.create(true).write(true);
     if append {
         opts.append(true);
-    } else {
-        opts.truncate(true);
     }
     #[cfg(unix)]
     {
@@ -75,9 +100,18 @@ pub fn write_nofollow(path: &Path, bytes: &[u8], append: bool) -> std::io::Resul
         // libc carries the correct value per target_os/target_arch
         // (the previous hardcoded pair was wrong off Linux/macOS:
         // FreeBSD uses the macOS value, some Linux arches differ).
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if !append {
+        f.set_len(0)?;
+    }
     f.write_all(bytes)
 }
 
@@ -859,6 +893,13 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
     let mut exit_code = 1; // 1 if no line was selected
 
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
+        if stdin_data.len() > MAX_SCAN_BYTES {
+            return BuiltinResult {
+                exit_code: 2,
+                stdout: Vec::new(),
+                stderr: format!("grep: scan exceeds {} byte limit\n", MAX_SCAN_BYTES).into_bytes(),
+            };
+        }
         let text = String::from_utf8_lossy(&stdin_data[..stdin_data.len().min(MAX_BUILTIN_BYTES)]);
         for line in text.lines() {
             if check_line(line) {
@@ -877,7 +918,11 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
         };
     }
 
-    for file in &files {
+    // Total bytes scanned across every file in this invocation;
+    // exceeding MAX_SCAN_BYTES stops the whole scan with exit 2
+    // (matches already emitted are kept, like the output cap).
+    let mut scanned: usize = 0;
+    'files: for file in &files {
         let path = match confined_path(cwd, file) {
             Ok(p) => p,
             Err(_) => return path_denied("grep", file),
@@ -893,14 +938,26 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
                 loop {
                     raw.clear();
                     // take() bounds allocation even for a newline-free
-                    // multi-GB line: at most MAX+1 bytes are ever read.
+                    // multi-GB line, and bounds the read to one byte
+                    // past the remaining scan budget so excess is
+                    // detected without scanning further.
+                    let take = (MAX_BUILTIN_BYTES + 1).min(MAX_SCAN_BYTES - scanned + 1);
                     match reader
                         .by_ref()
-                        .take((MAX_BUILTIN_BYTES + 1) as u64)
+                        .take(take as u64)
                         .read_until(b'\n', &mut raw)
                     {
                         Ok(0) => break,
                         Ok(_) => {
+                            scanned += raw.len();
+                            if scanned > MAX_SCAN_BYTES {
+                                exit_code = 2;
+                                stderr.extend_from_slice(
+                                    format!("grep: scan exceeds {} byte limit\n", MAX_SCAN_BYTES)
+                                        .as_bytes(),
+                                );
+                                break 'files;
+                            }
                             if raw.len() > MAX_BUILTIN_BYTES {
                                 exit_code = 2;
                                 stderr.extend_from_slice(
@@ -1038,16 +1095,27 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
     }
 
     // Streaming stats: chunked, constant memory regardless of file size.
-    fn stats_reader<R: Read>(mut r: R) -> std::io::Result<(usize, usize, usize)> {
+    // `budget` is the caller's remaining MAX_SCAN_BYTES allowance for
+    // this input; each read is limited to one byte past it, so excess
+    // is detected (FileTooLarge) without scanning further. Partial
+    // counts for an over-budget input are discarded by the caller.
+    fn stats_reader<R: Read>(mut r: R, budget: usize) -> std::io::Result<(usize, usize, usize)> {
         let (mut lines, mut words, mut bytes) = (0usize, 0usize, 0usize);
         let mut in_word = false;
         let mut buf = [0u8; 8192];
         loop {
-            let n = r.read(&mut buf)?;
+            let want = buf.len().min(budget - bytes + 1);
+            let n = r.read(&mut buf[..want])?;
             if n == 0 {
                 break;
             }
             bytes += n;
+            if bytes > budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!("scan exceeds {} byte limit", MAX_SCAN_BYTES),
+                ));
+            }
             for &b in &buf[..n] {
                 if b == b'\n' {
                     lines += 1;
@@ -1062,9 +1130,6 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
         }
         Ok((lines, words, bytes))
     }
-    let compute_stats =
-        |data: &[u8]| -> (usize, usize, usize) { stats_reader(data).unwrap_or((0, 0, 0)) };
-
     let format_counts = |lines: usize, words: usize, bytes: usize, label: &str| -> String {
         let mut parts = Vec::new();
         if count_lines {
@@ -1087,35 +1152,67 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
     let mut stderr = Vec::new();
     let mut exit_code = 0;
 
+    // Total bytes scanned across every input in this invocation
+    // (repeated "-" counts each time it is scanned).
+    let mut scanned: usize = 0;
+
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        let (lines, words, bytes) = compute_stats(stdin_data);
-        let line = format!("{}\n", format_counts(lines, words, bytes, ""));
-        stdout.extend_from_slice(line.as_bytes());
-        return BuiltinResult {
-            exit_code: 0,
-            stdout,
-            stderr,
+        return match stats_reader(stdin_data, MAX_SCAN_BYTES) {
+            Ok((lines, words, bytes)) => {
+                stdout.extend_from_slice(
+                    format!("{}\n", format_counts(lines, words, bytes, "")).as_bytes(),
+                );
+                BuiltinResult {
+                    exit_code: 0,
+                    stdout,
+                    stderr,
+                }
+            }
+            Err(e) => BuiltinResult {
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: format!("wc: -: {}\n", e).into_bytes(),
+            },
         };
     }
 
     for file in &files {
         if *file == "-" {
-            let (l, w, b) = compute_stats(stdin_data);
-            stdout.extend_from_slice(format!("{}\n", format_counts(l, w, b, "-")).as_bytes());
+            match stats_reader(stdin_data, MAX_SCAN_BYTES - scanned) {
+                Ok((l, w, b)) => {
+                    scanned += b;
+                    stdout
+                        .extend_from_slice(format!("{}\n", format_counts(l, w, b, "-")).as_bytes());
+                }
+                Err(e) => {
+                    exit_code = 1;
+                    stderr.extend_from_slice(format!("wc: -: {}\n", e).as_bytes());
+                    break;
+                }
+            }
         } else {
             let path = match confined_path(cwd, file) {
                 Ok(p) => p,
                 Err(_) => return path_denied("wc", file),
             };
-            match open_regular_nofollow(&path).and_then(stats_reader) {
+            let budget = MAX_SCAN_BYTES - scanned;
+            match open_regular_nofollow(&path).and_then(|f| stats_reader(f, budget)) {
                 Ok((l, w, b)) => {
+                    scanned += b;
                     stdout.extend_from_slice(
                         format!("{}\n", format_counts(l, w, b, file)).as_bytes(),
                     );
                 }
                 Err(e) => {
                     exit_code = 1;
+                    let over_budget = e.kind() == std::io::ErrorKind::FileTooLarge;
                     stderr.extend_from_slice(format!("wc: {}: {}\n", file, e).as_bytes());
+                    // Budget exhausted: further inputs would only scan
+                    // past the cap. Other per-file errors keep wc's
+                    // usual continue-with-next-file behaviour.
+                    if over_budget {
+                        break;
+                    }
                 }
             }
         }
@@ -1677,6 +1774,194 @@ mod tests {
         let r = builtin_cat(&["alias".to_string()], &[], &root);
         assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
         assert_eq!(r.stdout, b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_nofollow_rejects_fifo_and_device_normal_writes_unchanged() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = temp_root("write-fifo");
+        // Normal create / truncate / append unchanged.
+        let file = root.join("out.txt");
+        write_nofollow(&file, b"hello world", false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello world");
+        write_nofollow(&file, b"hi", false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hi");
+        write_nofollow(&file, b"!", true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hi!");
+        write_nofollow(&file, b"", false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "");
+
+        // FIFO with no reader: a plain open-for-write would block
+        // forever; it is rejected instead (pre-open check, with
+        // O_NONBLOCK covering a FIFO swapped in after that check).
+        let fifo = root.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(write_nofollow(&fifo, b"x", false).is_err());
+        assert!(write_nofollow(&fifo, b"x", true).is_err());
+        // FIFO with a reader held open: a write open would now
+        // succeed, so the regular-file check is what must reject it,
+        // and nothing may be delivered to the reader. A dummy writer
+        // is held too, so an empty read is WouldBlock rather than the
+        // EOF a writer-less FIFO returns.
+        let mut reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        for append in [false, true] {
+            let e = write_nofollow(&fifo, b"x", append).unwrap_err();
+            assert!(
+                e.to_string().contains("not a regular file"),
+                "append={append}: {e}"
+            );
+        }
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(writer);
+        drop(reader);
+        // touch on a FIFO goes through write_nofollow: rejected, not blocked.
+        let r = builtin_touch(&["pipe".to_string()], &root, &[]);
+        assert_eq!(r.exit_code, 1);
+        // Character device: rejected by the same check, both modes.
+        for append in [false, true] {
+            let e = write_nofollow(Path::new("/dev/null"), b"x", append).unwrap_err();
+            assert!(
+                e.to_string().contains("not a regular file"),
+                "append={append}: {e}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wc_and_grep_scan_cap_exact_excess_and_total_across_files() {
+        use std::io::{Seek, SeekFrom, Write};
+        // Sparse file of `len` bytes: "needle" on the first line, then
+        // zero-filled lines of 512 KiB (under grep's line cap), so the
+        // scan cap — not the line/output caps — is what trips.
+        fn sparse_lined(path: &Path, len: u64) {
+            let mut f = fs::File::create(path).unwrap();
+            f.set_len(len).unwrap();
+            f.write_all(b"needle\n").unwrap();
+            let chunk = 512 * 1024u64;
+            let mut pos = chunk - 1;
+            while pos < len {
+                f.seek(SeekFrom::Start(pos)).unwrap();
+                f.write_all(b"\n").unwrap();
+                pos += chunk;
+            }
+        }
+        let root = temp_root("scan-cap");
+        let chunk = 512 * 1024u64;
+
+        // Exactly at the cap: allowed for both.
+        sparse_lined(&root.join("big.txt"), MAX_SCAN_BYTES as u64);
+        let r = builtin_grep(&["needle".to_string(), "big.txt".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "needle\n");
+        let r = builtin_wc(&["-c".to_string(), "big.txt".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(
+            String::from_utf8_lossy(&r.stdout).contains(&MAX_SCAN_BYTES.to_string()),
+            "{}",
+            String::from_utf8_lossy(&r.stdout)
+        );
+
+        // One chunk past the cap: non-zero, scan-limit error; grep
+        // keeps the match already emitted, wc emits no count line.
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(root.join("big.txt"))
+                .unwrap();
+            f.set_len(MAX_SCAN_BYTES as u64 + chunk).unwrap();
+            f.seek(SeekFrom::Start(MAX_SCAN_BYTES as u64 + chunk - 1))
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        let r = builtin_grep(&["needle".to_string(), "big.txt".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 2);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "needle\n");
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("scan exceeds"),
+            "{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let r = builtin_wc(&["-c".to_string(), "big.txt".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("scan exceeds"),
+            "{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+
+        // Total across files: each 40 MiB input is under the cap, the
+        // pair is over it, so the second scan must trip the cap.
+        sparse_lined(&root.join("mid.txt"), 40 * 1024 * 1024);
+        let r = builtin_grep(
+            &[
+                "needle".to_string(),
+                "mid.txt".to_string(),
+                "mid.txt".to_string(),
+            ],
+            &[],
+            &root,
+        );
+        assert_eq!(r.exit_code, 2);
+        assert_eq!(
+            String::from_utf8_lossy(&r.stdout)
+                .matches("mid.txt:needle")
+                .count(),
+            2
+        );
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("scan exceeds"),
+            "{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let r = builtin_wc(
+            &[
+                "-c".to_string(),
+                "mid.txt".to_string(),
+                "mid.txt".to_string(),
+            ],
+            &[],
+            &root,
+        );
+        assert_eq!(r.exit_code, 1);
+        // First file's count line only; no partial count for the second.
+        assert_eq!(String::from_utf8_lossy(&r.stdout).lines().count(), 1);
+        assert!(
+            String::from_utf8_lossy(&r.stdout).contains("41943040"),
+            "{}",
+            String::from_utf8_lossy(&r.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("scan exceeds"),
+            "{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+
+        // Stdin over the cap: non-zero for both.
+        let big_stdin = vec![b'x'; MAX_SCAN_BYTES + 1];
+        let r = builtin_grep(&["needle".to_string()], &big_stdin, &root);
+        assert_eq!(r.exit_code, 2);
+        let r = builtin_wc(&["-c".to_string()], &big_stdin, &root);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 }
