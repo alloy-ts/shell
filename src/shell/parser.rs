@@ -282,12 +282,14 @@ impl ShellParser {
             }
 
             // Word / argument
-            let Some(word) = self.parse_word()? else {
+            let Some((word, was_quoted)) = self.parse_word()? else {
                 break;
             };
 
-            // Check if this is an env assignment prefix (e.g. FOO=bar) before command
-            if !parsed_any_arg && is_env_assignment(&word) {
+            // Check if this is an env assignment prefix (e.g. FOO=bar) before
+            // command. A quoted or escaped word is never an assignment:
+            // `'FOO=bar' cmd` and `FOO\=bar cmd` name a command, as in bash.
+            if !parsed_any_arg && !was_quoted && is_env_assignment(&word) {
                 let parts: Vec<&str> = word.splitn(2, '=').collect();
                 env_vars.push((parts[0].to_string(), parts[1].to_string()));
             } else {
@@ -335,7 +337,7 @@ impl ShellParser {
 
         if let Some(op) = matched_op {
             self.skip_blanks();
-            let Some(target) = self.parse_word()? else {
+            let Some((target, _was_quoted)) = self.parse_word()? else {
                 return Err("Syntax error: expected redirect target".to_string());
             };
             if target.is_empty() {
@@ -351,10 +353,12 @@ impl ShellParser {
     /// Parse a single word.
     ///
     /// Returns `None` when the current position cannot start a word (end of
-    /// input or a shell metacharacter). An empty `Some("")` is a *valid* word:
-    /// it comes from an explicit empty quoted string (`''`) and must be
-    /// preserved as an argument.
-    fn parse_word(&mut self) -> Result<Option<String>, String> {
+    /// input or a shell metacharacter). An empty `Some(("", _))` is a *valid*
+    /// word: it comes from an explicit empty quoted string (`''`) and must be
+    /// preserved as an argument. The `bool` is `was_quoted`: true if any part
+    /// of the word was single/double-quoted or backslash-escaped, which
+    /// disqualifies it as an env-assignment prefix.
+    fn parse_word(&mut self) -> Result<Option<(String, bool)>, String> {
         match self.peek() {
             None => return Ok(None),
             Some(first)
@@ -366,6 +370,7 @@ impl ShellParser {
         }
 
         let mut result = String::new();
+        let mut was_quoted = false;
 
         loop {
             let Some(ch) = self.peek() else {
@@ -376,6 +381,7 @@ impl ShellParser {
             }
 
             if ch == '\'' {
+                was_quoted = true;
                 // Single quotes: preserve literal contents verbatim.
                 self.advance();
                 let mut closed = false;
@@ -390,6 +396,7 @@ impl ShellParser {
                     return Err("Syntax error: unterminated single quote".to_string());
                 }
             } else if ch == '"' {
+                was_quoted = true;
                 // Double quotes: handle escape characters.
                 self.advance();
                 let mut closed = false;
@@ -422,8 +429,13 @@ impl ShellParser {
                 self.advance();
                 match self.advance() {
                     // Line continuation: the backslash-newline pair vanishes.
+                    // (Already stripped pre-parse outside single quotes, so
+                    // this is defensive; it is not quoting.)
                     Some('\n') => {}
-                    Some(escaped) => result.push(escaped),
+                    Some(escaped) => {
+                        was_quoted = true;
+                        result.push(escaped);
+                    }
                     None => {
                         return Err("Syntax error: unexpected end of input after '\\'".to_string());
                     }
@@ -434,7 +446,7 @@ impl ShellParser {
             }
         }
 
-        Ok(Some(result))
+        Ok(Some((result, was_quoted)))
     }
 
     /// Error for input the sequence parser cannot interpret.
@@ -651,5 +663,26 @@ mod tests {
             ]
         );
         assert_eq!(cmd.args, vec!["echo", "hi"]);
+    }
+
+    #[test]
+    fn quoted_or_escaped_assignment_is_a_command_name() {
+        for script in [
+            "'FOO=bar' echo hi",
+            "\"FOO=bar\" echo hi",
+            r"FOO\=bar echo hi",
+            "FOO='bar' echo hi",
+        ] {
+            let seq = parse_shell_script(script).unwrap();
+            let cmd = &seq.pipelines[0].1.commands[0];
+            assert!(cmd.env_vars.is_empty(), "{script}: {:?}", cmd.env_vars);
+            assert_eq!(cmd.args, vec!["FOO=bar", "echo", "hi"], "{script}");
+        }
+        // A plain assignment before a quoted word still assigns, and the
+        // quoted word then starts the command.
+        let seq = parse_shell_script("FOO=bar 'BAZ=qux' echo").unwrap();
+        let cmd = &seq.pipelines[0].1.commands[0];
+        assert_eq!(cmd.env_vars, vec![("FOO".to_string(), "bar".to_string())]);
+        assert_eq!(cmd.args, vec!["BAZ=qux", "echo"]);
     }
 }

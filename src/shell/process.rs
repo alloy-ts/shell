@@ -67,6 +67,14 @@ pub struct CommandResult {
 /// orphan workers. Works even after `Child` has been moved into a waiter
 /// thread (used by the bounded `wait()` path).
 fn kill_child_group(pgid: u32) {
+    // killpg(0, ...) signals *our own* process group, and a pgid above
+    // i32::MAX would wrap negative as i32 (killpg(-1, ...) broadcasts to
+    // every process we may signal). Neither is a child we spawned:
+    // run_command sets process_group(0), so a real child pgid is its
+    // positive pid. Refuse anything else.
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return;
+    }
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -314,6 +322,16 @@ mod tests {
             cleanup_timeout_ms: None,
             limits: None,
         }
+    }
+
+    #[test]
+    fn kill_child_group_refuses_own_and_wrapping_pgids() {
+        // 0 would signal our own process group; > i32::MAX wraps
+        // negative (killpg(-1) broadcasts). Both must be no-ops —
+        // surviving this test is the assertion.
+        kill_child_group(0);
+        kill_child_group(i32::MAX as u32 + 1);
+        kill_child_group(u32::MAX);
     }
 
     #[test]

@@ -12,9 +12,36 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_BUILTIN_BYTES: usize = 1024 * 1024;
 const MAX_SEQ_COUNT: i128 = 100_000;
 
+/// Open `path` for reading without following a final-component symlink
+/// (O_NOFOLLOW on Unix) and reject anything that is not a regular file.
+///
+/// Callers resolve the path through `confined_path` first, so a legitimate
+/// in-root symlink has already been resolved to its in-root target; a
+/// symlink still present at open time is one swapped in after that check
+/// and must not be followed. O_NONBLOCK (Unix) keeps the open itself from
+/// blocking on a FIFO with no writer, and the regular-file check then
+/// rejects FIFOs/devices/directories before any read can block the worker.
+pub fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(f)
+}
+
 /// Read at most `cap` bytes; Err(()) if the file is larger than cap.
 pub fn read_capped(path: &Path, cap: usize) -> std::result::Result<Vec<u8>, String> {
-    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut f = open_regular_nofollow(path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -45,11 +72,10 @@ pub fn write_nofollow(path: &Path, bytes: &[u8], append: bool) -> std::io::Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(target_os = "macos"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        opts.custom_flags(O_NOFOLLOW);
+        // libc carries the correct value per target_os/target_arch
+        // (the previous hardcoded pair was wrong off Linux/macOS:
+        // FreeBSD uses the macOS value, some Linux arches differ).
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(path)?;
     f.write_all(bytes)
@@ -627,6 +653,14 @@ fn builtin_ls(args: &[String], cwd: &Path) -> BuiltinResult {
     for path in target_paths {
         if path.is_file() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if stdout.len() + name.len() + 1 > MAX_BUILTIN_BYTES {
+                return BuiltinResult {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: format!("ls: output exceeds {} byte limit\n", MAX_BUILTIN_BYTES)
+                        .into_bytes(),
+                };
+            }
             stdout.extend_from_slice(name.as_bytes());
             stdout.push(b'\n');
         } else if let Ok(entries) = fs::read_dir(&path) {
@@ -652,7 +686,10 @@ fn builtin_ls(args: &[String], cwd: &Path) -> BuiltinResult {
 
             for (name, entry) in names {
                 let line = if long_format {
-                    let meta = entry.metadata().ok();
+                    // symlink_metadata: never follow the link, so a link
+                    // pointing outside the root leaks neither the target's
+                    // size nor its existence via stat success/failure.
+                    let meta = entry.path().symlink_metadata().ok();
                     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                     format!("{:8} {}\n", len, name)
                 } else {
@@ -846,8 +883,10 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
             Err(_) => return path_denied("grep", file),
         };
         // Stream line-by-line with a bounded line buffer and bounded
-        // total output; never load the whole file.
-        match fs::File::open(&path) {
+        // total output; never load the whole file. O_NOFOLLOW +
+        // regular-file check: a swapped-in link is not followed and a
+        // FIFO/device cannot block the worker.
+        match open_regular_nofollow(&path) {
             Ok(f) => {
                 let mut reader = BufReader::new(f);
                 let mut raw: Vec<u8> = Vec::new();
@@ -1068,7 +1107,7 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
                 Ok(p) => p,
                 Err(_) => return path_denied("wc", file),
             };
-            match fs::File::open(&path).and_then(stats_reader) {
+            match open_regular_nofollow(&path).and_then(stats_reader) {
                 Ok((l, w, b)) => {
                     stdout.extend_from_slice(
                         format!("{}\n", format_counts(l, w, b, file)).as_bytes(),
@@ -1559,6 +1598,85 @@ mod tests {
         assert!(r.stdout.is_empty());
         let r = builtin_seq(&["1".to_string(), "0".to_string(), "5".to_string()]);
         assert_eq!(r.exit_code, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ls_long_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("ls-link");
+        let outside = temp_root("ls-link-outside");
+        fs::write(outside.join("secret"), vec![b'x'; 10_000]).unwrap();
+        symlink(outside.join("secret"), root.join("alias")).unwrap();
+        fs::write(root.join("real.txt"), "hi").unwrap();
+        let r = builtin_ls(&["-l".to_string()], &root);
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        let out = String::from_utf8_lossy(&r.stdout);
+        // The link reports its own length (the target path), never the
+        // outside target's 10000 bytes.
+        let link_len = outside.join("secret").as_os_str().len();
+        assert!(out.contains(&format!("{:8} alias\n", link_len)), "{out}");
+        assert!(!out.contains("10000"), "{out}");
+        assert!(out.contains(&format!("{:8} real.txt\n", 2)), "{out}");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn ls_file_arguments_are_capped() {
+        let root = temp_root("ls-cap");
+        let name = "a".repeat(200);
+        fs::write(root.join(&name), "x").unwrap();
+        // Each file argument repeats the 200-byte name; enough of them
+        // must trip the same cap the directory branch enforces.
+        let args = vec![name; MAX_BUILTIN_BYTES / 200 + 2];
+        let r = builtin_ls(&args, &root);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("byte limit"),
+            "{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_and_symlink_reads_are_rejected_not_blocked() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("fifo");
+        // FIFO with no writer: a plain open-for-read would block forever.
+        let fifo = root.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(read_capped(&fifo, MAX_BUILTIN_BYTES).is_err());
+        for r in [
+            builtin_cat(&["pipe".to_string()], &[], &root),
+            builtin_grep(&["x".to_string(), "pipe".to_string()], &[], &root),
+            builtin_wc(&["pipe".to_string()], &[], &root),
+        ] {
+            assert_ne!(r.exit_code, 0);
+            assert!(
+                String::from_utf8_lossy(&r.stderr).contains("not a regular file"),
+                "{}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+        }
+        // A final-component symlink at open time is not followed
+        // (confined_path would have resolved a legitimate in-root link
+        // before this point, so what remains is a swapped-in link)...
+        fs::write(root.join("real.txt"), "keep").unwrap();
+        symlink("real.txt", root.join("alias")).unwrap();
+        assert!(read_capped(&root.join("alias"), MAX_BUILTIN_BYTES).is_err());
+        assert!(write_nofollow(&root.join("alias"), b"pwn", false).is_err());
+        assert_eq!(fs::read_to_string(root.join("real.txt")).unwrap(), "keep");
+        // ...while the same in-root link through a builtin still works,
+        // because confined_path resolves it inside the root first.
+        let r = builtin_cat(&["alias".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(r.stdout, b"keep");
         fs::remove_dir_all(root).unwrap();
     }
 }

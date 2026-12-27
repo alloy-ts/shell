@@ -431,6 +431,7 @@ name = "shell"
 version = "0.0.0"
 dependencies = [
  "fusevm",
+ "libc",
  "napi",
  "napi-build",
  "napi-derive",
