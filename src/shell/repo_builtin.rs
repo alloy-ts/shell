@@ -154,3 +154,27 @@ is-bare          Check if repository is bare\n";
         unknown => fail(format!("Unknown subcommand 'repo {}'\n", unknown)),
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::builtin_repo;
+    use std::path::Path;
+
+    #[test]
+    fn repo_subcommands_require_explicit_host_git_mapping() {
+        let result = builtin_repo(&["head".to_string()], Path::new("."), None);
+        assert_eq!(result.exit_code, 126);
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("host executable not allowed")
+        );
+    }
+
+    #[test]
+    fn repo_help_does_not_require_host_git_mapping() {
+        let result = builtin_repo(&[], Path::new("."), None);
+        assert_eq!(result.exit_code, 0);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("Usage: repo"));
+    }
+}
