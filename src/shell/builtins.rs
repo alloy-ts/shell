@@ -278,6 +278,136 @@ pub fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
         .any(|p| target == p || target.starts_with(p) || p.starts_with(target))
 }
 
+/// Directory segments whose whole subtree is secret material, aligned
+/// with the gate risk classifier (`.ssh`, `.gnupg`, `.aws`, `.azure`,
+/// `.kube`, password store, macOS keychains).
+const SECRET_DIR_SEGMENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".password-store",
+    "keychain",
+    "keychains",
+];
+
+/// Whether one path segment names secret material, case-insensitively
+/// (case-insensitive filesystems make `.ENV` and `.env` the same file).
+/// Aligned with the gate risk patterns: env files (`.env`, `.env.*`,
+/// `*.env`), key/certificate material, private-key names (the `.pub`
+/// public half is not secret), credential files (`.netrc`, `.npmrc`,
+/// `.git-credentials`, `secrets.json|yaml`, `credentials[.json|yaml]`).
+/// Deliberately narrower than a substring heuristic: `token.rs` or
+/// `secret.rs` source files stay readable.
+fn is_secret_segment(segment: &str) -> bool {
+    let s = segment.to_ascii_lowercase();
+    if s == ".env" || s.starts_with(".env.") || s.ends_with(".env") {
+        return true;
+    }
+    if [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
+        .iter()
+        .any(|ext| s.ends_with(ext))
+    {
+        return true;
+    }
+    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+        .iter()
+        .any(|prefix| s.starts_with(prefix))
+        && !s.ends_with(".pub")
+    {
+        return true;
+    }
+    if matches!(s.as_str(), ".netrc" | ".npmrc" | ".git-credentials") {
+        return true;
+    }
+    let stem = s.strip_prefix('.').unwrap_or(&s);
+    ["secret", "secrets", "credential", "credentials"]
+        .iter()
+        .any(|name| {
+            stem == *name
+                || stem == format!("{name}.json")
+                || stem == format!("{name}.yaml")
+                || stem == format!("{name}.yml")
+        })
+}
+
+/// Whether reading `resolved` (already through `confined_path`, so
+/// symlinks are resolved to their in-root target) would read secret
+/// material. This is the alias defence: `cat alias` where
+/// `alias -> .env` resolves to `.env` and is denied exactly like
+/// `cat .env`, which the gate risk classifier would hard-deny by name
+/// but an innocuous alias name slips past. Checked on the components
+/// relative to the cwd root, plus the root itself sitting inside a
+/// secret directory (cwd = `~/.ssh` must not make `cat config` safe).
+/// Pair rules cover `.git/config` (may embed credentials; other
+/// `.git/*` stays readable), `.docker/config.json`, `.config/gcloud`.
+pub fn is_secret_read_path(resolved: &Path, cwd: &Path) -> bool {
+    let root = canonical_root(cwd);
+    let root_segments: Vec<String> = root
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if root_segments
+        .iter()
+        .any(|s| SECRET_DIR_SEGMENTS.contains(&s.as_str()))
+        || secret_pair(&root_segments)
+    {
+        return true;
+    }
+    let relative = resolved.strip_prefix(&root).unwrap_or(resolved);
+    let segments: Vec<String> = relative
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    segments
+        .iter()
+        .any(|s| SECRET_DIR_SEGMENTS.contains(&s.as_str()) || is_secret_segment(s))
+        || secret_pair(&segments)
+}
+
+fn secret_pair(segments: &[String]) -> bool {
+    segments.windows(2).any(|pair| {
+        matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            (".git", "config") | (".docker", "config.json") | (".config", "gcloud")
+        )
+    })
+}
+
+/// Generic denial: names the user-supplied argument, never the
+/// resolved target, so `cat alias` does not disclose what `alias`
+/// points at beyond the fact that it is secret material.
+fn secret_denied(command: &str, target: &str) -> BuiltinResult {
+    BuiltinResult {
+        exit_code: 1,
+        stdout: Vec::new(),
+        stderr: format!("{command}: {target}: refusing to read secret path\n").into_bytes(),
+    }
+}
+
+/// `confined_path` plus the secret-read denial, for every builtin
+/// that reads file content (cat/grep/wc/awk) or stats an explicitly
+/// named target (ls). Listing a non-secret directory that merely
+/// contains a secret name is still allowed: names are not content.
+fn confined_read_path(
+    command: &str,
+    cwd: &Path,
+    target: &str,
+) -> std::result::Result<PathBuf, BuiltinResult> {
+    let path = confined_path(cwd, target).map_err(|_| path_denied(command, target))?;
+    if is_secret_read_path(&path, cwd) {
+        return Err(secret_denied(command, target));
+    }
+    Ok(path)
+}
+
 fn protected_denied(command: &str, target: &Path) -> BuiltinResult {
     BuiltinResult {
         exit_code: 1,
@@ -335,6 +465,7 @@ pub fn run_builtin(
             args,
             cwd,
             git_executable,
+            protected,
         )),
         "echo" => Some(builtin_echo(args)),
         "pwd" => Some(builtin_pwd(cwd)),
@@ -521,20 +652,46 @@ fn builtin_awk(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult 
         }
     };
 
+    // Inputs are capped in total at MAX_BUILTIN_BYTES (the previous
+    // fs::read_to_string loaded whole files unbounded), secret-named
+    // resolved targets are denied like every other read builtin, and
+    // read_capped rejects FIFOs/devices/swapped-in symlinks.
+    if stdin_data.len() > MAX_BUILTIN_BYTES {
+        return BuiltinResult {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: format!("awk: input exceeds {} byte limit\n", MAX_BUILTIN_BYTES).into_bytes(),
+        };
+    }
     let mut inputs = Vec::new();
+    let mut input_bytes: usize = 0;
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
         inputs.push(String::from_utf8_lossy(stdin_data).to_string());
     } else {
         for file in &files {
             if file == "-" {
+                input_bytes += stdin_data.len();
+                if input_bytes > MAX_BUILTIN_BYTES {
+                    return BuiltinResult {
+                        exit_code: 1,
+                        stdout: Vec::new(),
+                        stderr: format!("awk: input exceeds {} byte limit\n", MAX_BUILTIN_BYTES)
+                            .into_bytes(),
+                    };
+                }
                 inputs.push(String::from_utf8_lossy(stdin_data).to_string());
             } else {
-                let path = match confined_path(cwd, file) {
+                let path = match confined_read_path("awk", cwd, file) {
                     Ok(p) => p,
-                    Err(_) => return path_denied("awk", file),
+                    Err(denied) => return denied,
                 };
-                match fs::read_to_string(&path) {
-                    Ok(content) => inputs.push(content),
+                match read_capped(&path, MAX_BUILTIN_BYTES - input_bytes)
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+                {
+                    Ok(content) => {
+                        input_bytes += content.len();
+                        inputs.push(content);
+                    }
                     Err(e) => {
                         return BuiltinResult {
                             exit_code: 1,
@@ -592,7 +749,16 @@ fn builtin_awk(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult 
                 }
             }
 
-            stdout.extend_from_slice(out_parts.join(" ").as_bytes());
+            let line_out = out_parts.join(" ");
+            if stdout.len() + line_out.len() + 1 > MAX_BUILTIN_BYTES {
+                return BuiltinResult {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: format!("awk: output exceeds {} byte limit\n", MAX_BUILTIN_BYTES)
+                        .into_bytes(),
+                };
+            }
+            stdout.extend_from_slice(line_out.as_bytes());
             stdout.push(b'\n');
         }
     }
@@ -672,9 +838,12 @@ fn builtin_ls(args: &[String], cwd: &Path) -> BuiltinResult {
     } else {
         let mut resolved = Vec::new();
         for p in paths {
-            match confined_path(cwd, p) {
+            // An explicitly named secret target (or alias to one) is
+            // denied, metadata included; listing a directory that
+            // merely contains secret names stays allowed.
+            match confined_read_path("ls", cwd, p) {
                 Ok(path) => resolved.push(path),
-                Err(_) => return path_denied("ls", p),
+                Err(denied) => return denied,
             }
         }
         resolved
@@ -923,9 +1092,9 @@ fn builtin_grep(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult
     // (matches already emitted are kept, like the output cap).
     let mut scanned: usize = 0;
     'files: for file in &files {
-        let path = match confined_path(cwd, file) {
+        let path = match confined_read_path("grep", cwd, file) {
             Ok(p) => p,
-            Err(_) => return path_denied("grep", file),
+            Err(denied) => return denied,
         };
         // Stream line-by-line with a bounded line buffer and bounded
         // total output; never load the whole file. O_NOFOLLOW +
@@ -1045,9 +1214,9 @@ fn builtin_cat(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult 
                 stdout.extend_from_slice(stdin_data);
             }
         } else {
-            let path = match confined_path(cwd, arg) {
+            let path = match confined_read_path("cat", cwd, arg) {
                 Ok(p) => p,
-                Err(_) => return path_denied("cat", arg),
+                Err(denied) => return denied,
             };
             match read_capped(&path, MAX_BUILTIN_BYTES - stdout.len()) {
                 Ok(bytes) => stdout.extend_from_slice(&bytes),
@@ -1191,9 +1360,9 @@ fn builtin_wc(args: &[String], stdin_data: &[u8], cwd: &Path) -> BuiltinResult {
                 }
             }
         } else {
-            let path = match confined_path(cwd, file) {
+            let path = match confined_read_path("wc", cwd, file) {
                 Ok(p) => p,
-                Err(_) => return path_denied("wc", file),
+                Err(denied) => return denied,
             };
             let budget = MAX_SCAN_BYTES - scanned;
             match open_regular_nofollow(&path).and_then(|f| stats_reader(f, budget)) {
@@ -1369,6 +1538,26 @@ fn builtin_mv(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
                 stderr: b"mv: refusing to move cwd root\n".to_vec(),
             };
         }
+        // Rename must not launder a secret into an innocuous name
+        // (`mv ssh-alias/id_rsa stolen && cat stolen`), nor rename a
+        // directory whose secret child is only recognised by the
+        // pair rule (`.git/config`, `.docker/config.json`,
+        // `.config/gcloud/...` all become innocuous after a rename).
+        if let Ok(resolved) = confined_path(cwd, src) {
+            let base = resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if is_secret_read_path(&resolved, cwd)
+                || matches!(base.as_str(), ".git" | ".docker" | ".config")
+            {
+                return BuiltinResult {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: format!("mv: {src}: refusing to move secret path\n").into_bytes(),
+                };
+            }
+        }
         let target_path = if dest_is_dir {
             dest.join(src_path.file_name().unwrap_or_default())
         } else {
@@ -1377,6 +1566,17 @@ fn builtin_mv(args: &[String], cwd: &Path, protected: &[PathBuf]) -> BuiltinResu
 
         if is_protected(&target_path, protected) {
             return protected_denied("mv", &target_path);
+        }
+        if is_secret_read_path(&target_path, cwd) {
+            return BuiltinResult {
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: format!(
+                    "mv: {}: refusing to move secret path\n",
+                    args[args.len() - 1]
+                )
+                .into_bytes(),
+            };
         }
         if let Err(e) = fs::rename(&src_path, &target_path) {
             exit_code = 1;
@@ -1405,9 +1605,19 @@ fn builtin_exit(args: &[String]) -> BuiltinResult {
 
 fn builtin_yes(args: &[String]) -> BuiltinResult {
     let msg = if args.is_empty() { "y" } else { &args[0] };
-    // Generate a reasonable finite chunk for shell buffer
-    let mut stdout = Vec::new();
-    for _ in 0..100 {
+    // Generate a reasonable finite chunk for shell buffer, bounded by
+    // MAX_BUILTIN_BYTES: 100 repetitions of a long argument must not
+    // allocate past the builtin cap before the VM output cap sees it.
+    if msg.len() + 1 > MAX_BUILTIN_BYTES {
+        return BuiltinResult {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: format!("yes: output exceeds {} byte limit\n", MAX_BUILTIN_BYTES).into_bytes(),
+        };
+    }
+    let repetitions = 100.min(MAX_BUILTIN_BYTES / (msg.len() + 1));
+    let mut stdout = Vec::with_capacity(repetitions * (msg.len() + 1));
+    for _ in 0..repetitions {
         stdout.extend_from_slice(msg.as_bytes());
         stdout.push(b'\n');
     }
@@ -1842,6 +2052,217 @@ mod tests {
                 "append={append}: {e}"
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_named_reads_denied_direct_and_via_alias_legit_allowed() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("secret-alias");
+        fs::write(root.join(".env"), "FAKE_SECRET=value\n").unwrap();
+        fs::write(root.join("prod.env"), "FAKE_SECRET=value\n").unwrap();
+        fs::write(root.join(".ENV"), "FAKE_SECRET=value\n").unwrap();
+        fs::write(root.join("legit.txt"), "hello legit\n").unwrap();
+        fs::write(root.join("token.rs"), "pub struct Token;\n").unwrap();
+        fs::write(root.join("id_rsa.pub"), "ssh-rsa AAAA public\n").unwrap();
+        fs::write(root.join("key.pem"), "FAKE KEY\n").unwrap();
+        fs::write(root.join("secrets.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("sub/.ssh")).unwrap();
+        fs::write(root.join("sub/.ssh/id_rsa"), "FAKE KEY\n").unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[remote]\n").unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        symlink(".env", root.join("alias")).unwrap();
+        symlink(".ENV", root.join("alias-upper")).unwrap();
+        symlink("legit.txt", root.join("legit-alias")).unwrap();
+        symlink("sub/.ssh", root.join("ssh-alias")).unwrap();
+
+        // Direct secret names and innocuous aliases alike: denied,
+        // no content, and the alias error does not name the target.
+        for r in [
+            builtin_cat(&[".env".to_string()], &[], &root),
+            builtin_cat(&["alias".to_string()], &[], &root),
+            builtin_cat(&["alias-upper".to_string()], &[], &root),
+            builtin_cat(&["prod.env".to_string()], &[], &root),
+            builtin_cat(&["sub/.ssh/id_rsa".to_string()], &[], &root),
+            builtin_cat(&["ssh-alias/id_rsa".to_string()], &[], &root),
+            builtin_cat(&[".git/config".to_string()], &[], &root),
+            builtin_cat(&["key.pem".to_string()], &[], &root),
+            builtin_cat(&["secrets.json".to_string()], &[], &root),
+            builtin_grep(&["FAKE".to_string(), "alias".to_string()], &[], &root),
+            builtin_grep(&["FAKE".to_string(), ".env".to_string()], &[], &root),
+            builtin_wc(&["-c".to_string(), "alias".to_string()], &[], &root),
+            builtin_awk(&["{print}".to_string(), "alias".to_string()], &[], &root),
+            builtin_ls(&["alias".to_string()], &root),
+            builtin_ls(&["-l".to_string(), ".env".to_string()], &root),
+            builtin_ls(&["sub/.ssh".to_string()], &root),
+        ] {
+            assert_eq!(
+                r.exit_code,
+                1,
+                "stderr: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            assert!(r.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&r.stderr).contains("refusing to read secret path"),
+                "{}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+        }
+        let r = builtin_cat(&["alias".to_string()], &[], &root);
+        assert!(!String::from_utf8_lossy(&r.stderr).contains(".env"));
+        // No grep recursion: a directory argument errors, never scans.
+        let r = builtin_grep(
+            &["-r".to_string(), "FAKE".to_string(), ".".to_string()],
+            &[],
+            &root,
+        );
+        assert_ne!(r.exit_code, 0);
+        assert!(r.stdout.is_empty());
+
+        // Legit files and legit symlinks still read, including the
+        // public half of a key pair and non-credential .git files.
+        for (arg, expected) in [
+            ("legit.txt", "hello legit\n"),
+            ("legit-alias", "hello legit\n"),
+            ("token.rs", "pub struct Token;\n"),
+            ("id_rsa.pub", "ssh-rsa AAAA public\n"),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+        ] {
+            let r = builtin_cat(&[arg.to_string()], &[], &root);
+            assert_eq!(
+                r.exit_code,
+                0,
+                "{arg}: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&r.stdout), expected);
+        }
+        // Listing names is allowed: a directory containing .env lists
+        // (hidden without -a, named with -a); content stays denied.
+        let r = builtin_ls(&[], &root);
+        assert_eq!(r.exit_code, 0);
+        assert!(String::from_utf8_lossy(&r.stdout).contains("legit.txt"));
+        assert!(
+            !String::from_utf8_lossy(&r.stdout)
+                .lines()
+                .any(|line| line == ".env")
+        );
+        let r = builtin_ls(&["-a".to_string()], &root);
+        assert_eq!(r.exit_code, 0);
+        assert!(
+            String::from_utf8_lossy(&r.stdout)
+                .lines()
+                .any(|line| line == ".env")
+        );
+        // Rename laundering is denied source- and dest-side; the
+        // secret stays put and no innocuous copy appears.
+        for args in [
+            vec!["alias", "stolen"],
+            vec!["ssh-alias/id_rsa", "stolen"],
+            vec![".git", "git2"],
+            vec!["legit.txt", ".env"],
+            vec!["legit.txt", "ssh-alias/id_rsa"],
+        ] {
+            let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let r = builtin_mv(&owned, &root, &[]);
+            assert_eq!(r.exit_code, 1, "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&r.stderr).contains("refusing to move secret path"),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+        }
+        assert!(root.join(".env").exists());
+        assert!(!root.join("stolen").exists());
+        assert!(!root.join("git2").exists());
+        let r = builtin_mv(
+            &["legit.txt".to_string(), "renamed.txt".to_string()],
+            &root,
+            &[],
+        );
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(root.join("renamed.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn secret_read_path_patterns() {
+        let root = temp_root("secret-patterns");
+        let canonical = fs::canonicalize(&root).unwrap();
+        for rel in [
+            ".env",
+            ".env.local",
+            "app.env",
+            ".aws/credentials",
+            ".gnupg/private-keys-v1.d/key",
+            ".azure/accessTokens.json",
+            ".kube/config",
+            ".password-store/site.gpg",
+            ".git/config",
+            ".docker/config.json",
+            ".config/gcloud/credentials.db",
+            "id_ed25519",
+            "cert.p12",
+            ".netrc",
+            ".npmrc",
+            ".git-credentials",
+            "credentials.yaml",
+            "secret.json",
+            "keychains/login.keychain-db",
+        ] {
+            assert!(is_secret_read_path(&canonical.join(rel), &root), "{rel}");
+        }
+        for rel in [
+            "legit.txt",
+            "notes.env.txt",
+            "environment.md",
+            "src/token.rs",
+            "src/secret.rs",
+            "id_ed25519.pub",
+            ".git/HEAD",
+            ".docker/other.json",
+            ".config/app/settings.json",
+            "secrets.md",
+        ] {
+            assert!(!is_secret_read_path(&canonical.join(rel), &root), "{rel}");
+        }
+        // Cwd root itself inside a secret directory: plain names deny.
+        let ssh_root = canonical.join(".ssh");
+        assert!(is_secret_read_path(&ssh_root.join("config"), &ssh_root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn awk_and_yes_are_capped() {
+        let root = temp_root("awk-yes-caps");
+        let f = fs::File::create(root.join("big.txt")).unwrap();
+        f.set_len(2 * MAX_BUILTIN_BYTES as u64).unwrap();
+        drop(f);
+        let r = builtin_awk(&["{print}".to_string(), "big.txt".to_string()], &[], &root);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&r.stderr).contains("byte limit"));
+        fs::write(root.join("rows.txt"), "a 1\nb 2\n").unwrap();
+        let r = builtin_awk(
+            &["{print $1}".to_string(), "rows.txt".to_string()],
+            &[],
+            &root,
+        );
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "a\nb\n");
+
+        let r = builtin_yes(&["x".repeat(20_000)]);
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stdout.len() <= MAX_BUILTIN_BYTES);
+        assert_eq!(r.stdout.len(), 52 * 20_001);
+        let r = builtin_yes(&["x".repeat(MAX_BUILTIN_BYTES)]);
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stdout.is_empty());
+        let r = builtin_yes(&[]);
+        assert_eq!(r.stdout, b"y\n".repeat(100));
         fs::remove_dir_all(root).unwrap();
     }
 

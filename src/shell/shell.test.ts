@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
   $,
   Shell,
+  defaultAllowHostExecutables,
   ShellCommandPromise,
   exec,
   execSync,
@@ -97,9 +98,20 @@ describe("Bun-compatible Shell ($)", () => {
     ).toThrow(/absolute path/);
   });
 
-  test("default Shell allows node from process.execPath", () => {
+  test("default Shell denies node/npm (deny-by-default, explicit opt-in works)", () => {
+    expect(defaultAllowHostExecutables).toEqual({});
+    expect($.allowHostExecutables()).toEqual({});
     const shell = new Shell();
-    const res = shell.run(`node -e "console.log(1 + 1)"`);
+    for (const cmd of [`node -e "console.log(1 + 1)"`, "npm --version"]) {
+      const res = shell.run(cmd, { nothrow: true });
+      expect(res.exitCode).toBe(126);
+      expect(res.stdout.toString()).toBe("");
+      expect(res.stderr.toString()).toContain("not allowed");
+    }
+    const optedIn = new Shell({
+      allowHostExecutables: { node: process.execPath },
+    });
+    const res = optedIn.run(`node -e "console.log(1 + 1)"`);
     expect(res.stdout.toString().trim()).toBe("2");
   });
 

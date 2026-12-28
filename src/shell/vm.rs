@@ -2,12 +2,14 @@
 
 use fusevm::host::ShellHost;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::shell::ast::{CommandNode, LogicalOp, PipelineNode, PipelineSequence, RedirectOp};
 use crate::shell::builtins::{
-    MAX_BUILTIN_BYTES, is_builtin, is_protected, read_capped, run_builtin, write_nofollow,
+    MAX_BUILTIN_BYTES, confined_path, is_builtin, is_protected, is_secret_read_path, read_capped,
+    run_builtin, write_nofollow,
 };
 use crate::shell::parser::{SYNTAX_ERROR_EXIT, parse_shell_script};
 use crate::shell::process::{CommandOptions, EnvEntry, run_command};
@@ -18,8 +20,7 @@ pub const MAX_SCRIPT_DEPTH: usize = 8;
 
 /// Execution context threaded through the whole pipeline evaluation.
 ///
-/// Four allow-surfaces exist, all deny-by-default (except host executables,
-/// which the JS wrapper defaults to node + npm):
+/// Four allow-surfaces exist, all deny-by-default:
 ///
 /// - `allow_host_executables`: command name -> absolute host executable path.
 /// - `allow_local_executables`: command name -> path relative to the shell cwd
@@ -29,8 +30,9 @@ pub const MAX_SCRIPT_DEPTH: usize = 8;
 ///   as commands. Script bodies are parsed and executed **inside this shell
 ///   VM** with the same allow-surfaces — they can never escape the sandbox.
 /// - `allow_node_modules_bin`: `node_modules/.bin` entry names (or `"*"`)
-///   exposed as commands. Resolved by walking up from cwd; spawned directly
-///   by the OS, so each allowed entry gets full host access.
+///   exposed as commands. Resolved at the cwd root only (never a parent
+///   directory); spawned directly by the OS, so each allowed entry gets
+///   full host access.
 #[derive(Clone, Copy)]
 pub struct ExecContext<'a> {
     pub cwd: &'a Path,
@@ -143,11 +145,26 @@ fn redir_write_path(
 }
 
 fn redir_path(cwd: &Path, target: &str) -> std::result::Result<PathBuf, ShellOutput> {
-    crate::shell::builtins::confined_path(cwd, target).map_err(|e| ShellOutput {
+    confined_path(cwd, target).map_err(|e| ShellOutput {
         stdout: Vec::new(),
         stderr: format!("shell: {e}\n").into_bytes(),
         exit_code: 1,
     })
+}
+
+/// Input redirection is a content read, so it gets the same
+/// secret-path denial as cat/grep/wc/awk: `cat < alias` where
+/// `alias -> .env` must not bypass the alias defence.
+fn redir_read_path(cwd: &Path, target: &str) -> std::result::Result<PathBuf, ShellOutput> {
+    let p = redir_path(cwd, target)?;
+    if is_secret_read_path(&p, cwd) {
+        return Err(ShellOutput {
+            stdout: Vec::new(),
+            stderr: format!("shell: {target}: refusing to read secret path\n").into_bytes(),
+            exit_code: 1,
+        });
+    }
+    Ok(p)
 }
 
 fn denied_output(command: &str) -> ShellOutput {
@@ -162,23 +179,25 @@ fn denied_output(command: &str) -> ShellOutput {
     }
 }
 
-/// Walk up from `start` looking for the first existing `rel` path.
-fn find_up(start: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut dir = Some(start.to_path_buf());
-    while let Some(d) = dir {
-        let candidate = d.join(rel);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        dir = d.parent().map(Path::to_path_buf);
-    }
-    None
+/// Resolve `rel` at the cwd root only. The cwd is the shell root:
+/// package scripts and `.bin` entries must never be read from a
+/// parent directory above it (a parent `package.json`/`node_modules`
+/// is outside the confined workspace, however the command was
+/// approved). `confined_path` also resolves symlinks, so a
+/// `package.json`/`node_modules` symlink pointing above the root is
+/// rejected rather than followed out.
+fn find_at_root(cwd: &Path, rel: &str) -> Option<PathBuf> {
+    let candidate = confined_path(cwd, rel).ok()?;
+    candidate.exists().then_some(candidate)
 }
 
-/// Read a script body from the nearest package.json walking up from cwd.
+/// Read a script body from the package.json at the cwd root.
 fn read_package_script(cwd: &Path, name: &str) -> Option<String> {
-    let pkg_path = find_up(cwd, Path::new("package.json"))?;
-    let content = fs::read_to_string(pkg_path).ok()?;
+    let pkg_path = find_at_root(cwd, "package.json")?;
+    if !pkg_path.is_file() || is_secret_read_path(&pkg_path, cwd) {
+        return None;
+    }
+    let content = String::from_utf8(read_capped(&pkg_path, MAX_BUILTIN_BYTES).ok()?).ok()?;
     let value: serde_json::Value = serde_json::from_str(&content).ok()?;
     value
         .get("scripts")?
@@ -193,18 +212,27 @@ fn allow_list_permits(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == "*" || s == name)
 }
 
-/// Resolve a `node_modules/.bin` entry by walking up from cwd.
+/// Resolve a `node_modules/.bin` entry at the cwd root only. The
+/// entry name must be a plain file name (no path traversal out of
+/// `.bin` under a `"*"` allow), and the resolved target must stay
+/// inside the root and not be secret material: a `.bin` symlink to
+/// an outside or secret-named executable is not spawned. The
+/// symlink path itself is returned, preserving normal `.bin`
+/// argv0/location semantics for in-root targets.
 fn resolve_node_modules_bin(cwd: &Path, name: &str) -> Option<PathBuf> {
-    let bin_dir = find_up(cwd, Path::new("node_modules").join(".bin").as_path())?;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let bin_dir = find_at_root(cwd, "node_modules/.bin")?;
     let mut candidates = vec![name.to_string()];
     if cfg!(windows) {
         candidates.push(format!("{name}.cmd"));
         candidates.push(format!("{name}.exe"));
     }
     for candidate in candidates {
-        let p = bin_dir.join(&candidate);
-        if p.is_file() {
-            return Some(p);
+        let resolved = confined_path(cwd, &format!("node_modules/.bin/{candidate}")).ok()?;
+        if resolved.is_file() && !is_secret_read_path(&resolved, cwd) {
+            return Some(bin_dir.join(&candidate));
         }
     }
     None
@@ -411,7 +439,7 @@ fn execute_command(cmd: &CommandNode, mut stdin_data: Vec<u8>, ctx: &ExecContext
     // Process input redirections `<` (capped read, after permission check)
     for redir in &cmd.redirects {
         if matches!(redir.op, RedirectOp::Input) {
-            let file_path = match redir_path(cwd, &redir.target) {
+            let file_path = match redir_read_path(cwd, &redir.target) {
                 Ok(p) => p,
                 Err(out) => return out,
             };
@@ -932,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn node_modules_bin_resolved_from_nested_cwd() {
+    fn node_modules_bin_not_resolved_above_cwd_root() {
         let dir = temp_dir("bin-nested");
         #[cfg(unix)]
         write_exec(
@@ -941,7 +969,15 @@ mod tests {
         );
         let nested = dir.join("packages/app/src");
         fs::create_dir_all(&nested).unwrap();
+        // cwd is the shell root: a parent node_modules/.bin above it
+        // must not be read or spawned, however it was allowlisted.
         let mut ctx = TestCtx::new(&nested);
+        ctx.allow_bin = vec!["upstream".to_string()];
+        let out = ctx.run("upstream");
+        assert_eq!(out.exit_code, 126);
+        assert!(out.stdout.is_empty());
+        // The same entry at the cwd root still resolves.
+        let mut ctx = TestCtx::new(&dir);
         ctx.allow_bin = vec!["upstream".to_string()];
         let out = ctx.run("upstream");
         assert_eq!(
@@ -951,6 +987,96 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from-root");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_script_not_read_above_cwd_root() {
+        let dir = temp_dir("script-above-root");
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"t","scripts":{"greet":"echo parent-script"}}"#,
+        )
+        .unwrap();
+        let nested = dir.join("packages/app");
+        fs::create_dir_all(&nested).unwrap();
+        // No package.json at the cwd root: the parent's must not run.
+        let mut ctx = TestCtx::new(&nested);
+        ctx.allow_scripts = vec!["greet".to_string()];
+        let out = ctx.run("greet");
+        assert_eq!(out.exit_code, 126);
+        assert!(out.stdout.is_empty());
+        // A root package.json without the script does not fall
+        // through to the parent's either.
+        fs::write(
+            nested.join("package.json"),
+            r#"{"name":"app","scripts":{}}"#,
+        )
+        .unwrap();
+        let out = ctx.run("greet");
+        assert_eq!(out.exit_code, 126);
+        assert!(out.stdout.is_empty());
+        // At the root itself the script still runs.
+        let mut ctx = TestCtx::new(&dir);
+        ctx.allow_scripts = vec!["greet".to_string()];
+        let out = ctx.run("greet");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "parent-script");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_and_bin_symlinks_above_root_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("above-root-links");
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"t","scripts":{"greet":"echo parent-script"}}"#,
+        )
+        .unwrap();
+        write_exec(
+            &dir.join("node_modules/.bin/upstream"),
+            "#!/bin/sh\necho from-root\n",
+        );
+        let nested = dir.join("app");
+        fs::create_dir_all(&nested).unwrap();
+        // Symlinks at the root pointing above it are the same escape
+        // as walking up: neither is followed out.
+        symlink(dir.join("package.json"), nested.join("package.json")).unwrap();
+        symlink(dir.join("node_modules"), nested.join("node_modules")).unwrap();
+        let mut ctx = TestCtx::new(&nested);
+        ctx.allow_scripts = vec!["greet".to_string()];
+        ctx.allow_bin = vec!["upstream".to_string()];
+        assert_eq!(ctx.run("greet").exit_code, 126);
+        assert_eq!(ctx.run("upstream").exit_code, 126);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_redirect_secret_alias_denied_legit_allowed() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("redir-secret");
+        fs::write(dir.join(".env"), "FAKE_SECRET=value\n").unwrap();
+        fs::write(dir.join("legit.txt"), "hello legit\n").unwrap();
+        symlink(".env", dir.join("alias")).unwrap();
+        symlink("legit.txt", dir.join("legit-alias")).unwrap();
+        let ctx = TestCtx::new(&dir);
+        for script in ["cat < .env", "cat < alias", "grep FAKE < alias"] {
+            let out = ctx.run(script);
+            assert_eq!(out.exit_code, 1, "{script}");
+            assert!(out.stdout.is_empty(), "{script}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("refusing to read secret path"),
+                "{script}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let out = ctx.run("cat < legit-alias");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello legit\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

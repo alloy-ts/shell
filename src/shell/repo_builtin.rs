@@ -1,9 +1,11 @@
 //! `repo` builtin implemented with the `git` CLI so it works without the
 //! monorepo's gix-backed repository module.
 
-use crate::shell::builtins::{BuiltinResult, confined_path};
+use crate::shell::builtins::{BuiltinResult, confined_path, is_protected};
 use crate::shell::process::{CommandOptions, outcome_from_command_result, run_command};
+use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 
 struct GitOutput {
     success: bool,
@@ -63,6 +65,7 @@ pub fn builtin_repo(
     args: &[String],
     cwd: &Path,
     git_executable: Option<&str>,
+    protected: &[PathBuf],
 ) -> BuiltinResult {
     if args.is_empty() {
         let help = b"Usage: repo <subcommand> [args...]\n\
@@ -115,12 +118,22 @@ is-bare          Check if repository is bare\n";
         },
         "init" => {
             let target = match subargs.first() {
-                None => cwd.to_path_buf(),
+                None => fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
                 Some(p) => match confined_path(cwd, p) {
                     Ok(path) => path,
                     Err(e) => return fail(format!("repo init: {e}\n")),
                 },
             };
+            // Protected check before `git init` writes anything: init
+            // creates `.git/` in the target, so a protected target (or
+            // an ancestor of one, or a symlink resolving to one) must
+            // refuse here, not after git has run.
+            if is_protected(&target, protected) {
+                return fail(format!(
+                    "repo init: refusing to modify protected path {}\n",
+                    target.display()
+                ));
+            }
             let target_str = target.to_string_lossy().to_string();
 
             match run_git(git, cwd, &["init", "--initial-branch=main", &target_str]) {
@@ -167,5 +180,93 @@ is-bare          Check if repository is bare\n";
             Err(e) => fail(format!("repo error: {}\n", e)),
         },
         unknown => fail(format!("Unknown subcommand 'repo {}'\n", unknown)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("shell-repo-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn init(args: &[&str], cwd: &Path, git: Option<&str>, protected: &[PathBuf]) -> BuiltinResult {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        builtin_repo(&owned, cwd, git, protected)
+    }
+
+    #[test]
+    fn repo_init_refuses_protected_before_git_runs() {
+        let root = temp_dir("init-protected");
+        let protected_dir = root.join("shell");
+        fs::create_dir_all(protected_dir.join("rules")).unwrap();
+        let protected = vec![fs::canonicalize(&protected_dir).unwrap()];
+        // A nonexistent git proves the refusal happens before any
+        // spawn: a git error would mean the check came too late.
+        let git = Some("/nonexistent-git-for-test");
+        for args in [
+            vec!["init", "shell"],
+            vec!["init", "shell/rules"],
+            // Ancestor of a protected path: init at the root would
+            // write .git/ around the protected tree.
+            vec!["init"],
+            vec!["init", "."],
+        ] {
+            let r = init(&args, &root, git, &protected);
+            assert_eq!(r.exit_code, 1, "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&r.stderr).contains("refusing to modify protected path"),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+        }
+        assert!(!protected_dir.join(".git").exists());
+        assert!(!root.join(".git").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_init_refuses_symlink_to_protected() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("init-protected-link");
+        let protected_dir = root.join("shell");
+        fs::create_dir_all(&protected_dir).unwrap();
+        symlink("shell", root.join("alias")).unwrap();
+        let protected = vec![fs::canonicalize(&protected_dir).unwrap()];
+        let r = init(
+            &["init", "alias"],
+            &root,
+            Some("/nonexistent-git-for-test"),
+            &protected,
+        );
+        assert_eq!(r.exit_code, 1);
+        assert!(String::from_utf8_lossy(&r.stderr).contains("protected"));
+        assert!(!protected_dir.join(".git").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repo_init_unprotected_still_works() {
+        if !Path::new("/usr/bin/git").exists() {
+            return;
+        }
+        let root = temp_dir("init-allowed");
+        let protected_dir = root.join("shell");
+        fs::create_dir_all(&protected_dir).unwrap();
+        let protected = vec![fs::canonicalize(&protected_dir).unwrap()];
+        // Sibling of the protected tree: allowed. (Init at the root
+        // itself is refused above as a protected ancestor, so the
+        // allowed shape is a fresh subdirectory.)
+        fs::create_dir_all(root.join("fresh")).unwrap();
+        let r = init(&["init", "fresh"], &root, Some("/usr/bin/git"), &protected);
+        assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(root.join("fresh/.git").is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 }

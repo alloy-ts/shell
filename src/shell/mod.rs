@@ -27,9 +27,9 @@ use crate::shell::vm::execute_pipeline_sequence;
 
 /// Options for the `Shell` constructor and per-command `run` calls.
 ///
-/// All allow-surfaces are deny-by-default. The JS wrapper additionally
-/// defaults `allowHostExecutables` to node + npm (absolute paths) when the
-/// caller does not pass one explicitly.
+/// All allow-surfaces are deny-by-default, in the JS wrapper too:
+/// no host executable (node/npm included) runs unless explicitly
+/// allowlisted by name with an absolute path.
 ///
 /// - `allow_host_executables`: command name -> absolute host executable path.
 ///   Commands not present are denied with exit code 126; builtins unaffected.
@@ -40,8 +40,9 @@ use crate::shell::vm::execute_pipeline_sequence;
 ///   as shell commands. Script bodies are parsed and executed inside the
 ///   shell VM with the same allow-surfaces — they cannot escape the sandbox.
 /// - `allow_node_modules_bin`: `node_modules/.bin` entry names (or `"*"`)
-///   exposed as shell commands, resolved by walking up from cwd. Entries are
-///   spawned directly by the OS, so each allowed name gets full host access.
+///   exposed as shell commands, resolved at the cwd root only, never a
+///   parent directory. Entries are spawned directly by the OS, so each
+///   allowed name gets full host access.
 #[napi(object)]
 #[derive(Clone, Default)]
 pub struct ShellOpts {

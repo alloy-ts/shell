@@ -65,16 +65,16 @@ shell.run("echo one\necho two");   // both lines run, stdout is "one\ntwo\n"
 
 ## Allow-surfaces
 
-All four are deny-by-default. The TypeScript wrapper additionally defaults
-`allowHostExecutables` to `node` and `npm` (absolute paths) when the caller
-does not pass one explicitly; every other surface starts empty.
+All four are deny-by-default, in the TypeScript wrapper too: no host
+executable (`node`/`npm` included) runs unless explicitly allowlisted by
+name with an absolute path, e.g. `{ node: process.execPath }`.
 
 | Option | Shape | Resolution |
 | --- | --- | --- |
 | `allowHostExecutables` | `{ name: absolutePath }` | Host executables. Commands not listed are denied with exit 126. |
 | `allowLocalExecutables` | `{ name: relativePath }` | Project-relative paths, resolved against the shell cwd at run time. A missing target reports exit 127. |
 | `allowPackageScripts` | `string[]` (`"*"` = all) | `package.json` scripts, executed **inside the VM** with the same allow-surfaces — a script cannot invoke anything you have not allowed. |
-| `allowNodeModulesBin` | `string[]` (`"*"` = all) | `node_modules/.bin` entries, resolved by walking up from the cwd and spawned directly (full host access — allow per name, not with `"*"`). |
+| `allowNodeModulesBin` | `string[]` (`"*"` = all) | `node_modules/.bin` entries at the cwd root only (never a parent directory), spawned directly (full host access — allow per name, not with `"*"`). Package scripts likewise come from the cwd root's `package.json` only. |
 
 ```ts
 const shell = new Shell({
@@ -91,6 +91,12 @@ const result = shell.run("vitest --run");
 Filesystem builtins (`cat`, `ls`, `rm`, `mv`, `touch`, `mkdir`, `grep`, `wc`,
 `awk`, `cd`) and every redirection target are confined to the shell cwd:
 absolute paths, `..` traversal and symlinks pointing outside are rejected.
+Content reads (`cat`/`grep`/`wc`/`awk`, input redirection, explicitly named
+`ls` targets) also refuse secret-named resolved targets — `.env`/`*.env`,
+`.ssh`/`.aws`/`.gnupg` subtrees, `.git/config`, private keys, credential
+files — so an innocuous symlink alias to `.env` reads no better than `.env`
+itself, and `mv` will not rename one into an innocuous name. Listing a
+directory that merely contains such a name is allowed.
 
 ## Exit codes
 

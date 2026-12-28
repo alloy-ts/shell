@@ -1,4 +1,3 @@
-import { dirname, join } from "node:path";
 import {
   Shell as NapiShell,
   type ShellOpts,
@@ -14,17 +13,12 @@ import {
 } from "../../dist/index.mjs";
 
 /**
- * Default host-executable allowlist: only `node` and `npm` are permitted.
- * Paths are absolute — node comes from the `process` global (`process.execPath`)
- * and npm is resolved as its sibling in the same directory.
+ * Default host-executable allowlist: empty = no host executables are
+ * permitted, `node`/`npm` included. Deny-by-default like every other
+ * allow-surface; opt in explicitly per name with absolute paths, e.g.
+ * `{ node: process.execPath }`.
  */
-export const defaultAllowHostExecutables: Record<string, string> = {
-  node: process.execPath,
-  npm: join(
-    dirname(process.execPath),
-    process.platform === "win32" ? "npm.cmd" : "npm",
-  ),
-};
+export const defaultAllowHostExecutables: Record<string, string> = {};
 
 /**
  * Default package.json script allowlist: empty = no scripts are exposed.
@@ -68,9 +62,9 @@ export type ShellConfig = ShellOpts;
 /**
  * Wrapper over the napi `Shell` that applies the default allow-surfaces
  * whenever the caller does not pass them explicitly:
- * - `allowHostExecutables`: node + npm (absolute paths).
- * - `allowPackageScripts`, `allowNodeModulesBin`, `allowLocalExecutables`:
- *   empty (deny-by-default).
+ * - `allowHostExecutables`, `allowPackageScripts`,
+ *   `allowNodeModulesBin`, `allowLocalExecutables`: all empty
+ *   (deny-by-default, node/npm included).
  * Any explicit value — including `{}`/`[]` to deny — always wins.
  */
 class ShellWithDefaults extends NapiShell {
